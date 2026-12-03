@@ -1,0 +1,9 @@
+node_modules/
+# Local app data: boards, tasks, activity logs
+data/
+# Repos cloned from GitHub URLs
+workspace/
+# Agent worktrees, MCP configs
+.taskpilot/
+# Secrets
+.env

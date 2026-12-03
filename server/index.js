@@ -1,0 +1,380 @@
+'use strict';
+// Taskpilot server: serves the board UI, a JSON API, and a live event stream.
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+
+const ROOT = path.join(__dirname, '..');
+loadEnv(path.join(ROOT, '.env'));
+
+const store = require('./store');
+const git = require('./git');
+const runner = require('./runner');
+
+const PORT = parseInt(process.env.PORT || '4321', 10);
+const HOST = process.env.HOST || '127.0.0.1';
+const PUBLIC = path.join(ROOT, 'public');
+const WORKSPACE = path.join(ROOT, 'workspace');
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon'
+};
+
+function loadEnv(file) {
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch (e) { return; }
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const i = line.indexOf('=');
+    if (i < 0) continue;
+    const key = line.slice(0, i).trim();
+    let val = line.slice(i + 1).trim().replace(/^(['"])(.*)\1$/, '$2');
+    if (!(key in process.env)) process.env[key] = val;
+  }
+}
+
+class HttpError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+
+function bad(msg) { return new HttpError(400, msg); }
+
+function sendJson(res, status, obj) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(obj));
+}
+
+async function readBody(req) {
+  let s = '';
+  for await (const chunk of req) {
+    s += chunk;
+    if (s.length > 1e6) throw new HttpError(413, 'Request too large');
+  }
+  if (!s) return {};
+  try { return JSON.parse(s); } catch (e) { throw bad('Invalid JSON'); }
+}
+
+function str(v, max) {
+  return typeof v === 'string' ? v.trim().slice(0, max || 500) : '';
+}
+
+// ---------- state ----------
+
+function publicState() {
+  const db = store.db;
+  return {
+    now: Date.now(),
+    folders: db.folders,
+    boards: db.boards,
+    tasks: db.tasks.map((t) => Object.assign({}, t, {
+      worktrees: (t.worktrees || []).map((w) => ({
+        label: w.label, slug: w.slug, base: w.base, pushed: !!w.pushed, committed: !!w.committed,
+        prNumber: w.prNumber || null, prUrl: w.prUrl || null, compareUrl: w.compareUrl || null,
+        merged: !!w.merged, error: w.error || null
+      }))
+    })),
+    running: runner.runningIds(),
+    config: {
+      hasGithubToken: !!(process.env.GITHUB_TOKEN || '').trim(),
+      maxConcurrent: runner.maxConcurrent(),
+      stuckAfterSec: parseInt(process.env.STUCK_AFTER_SEC || '180', 10) || 180
+    }
+  };
+}
+
+const clients = new Set();
+let broadcastTimer = null;
+function broadcast() {
+  if (broadcastTimer) return;
+  broadcastTimer = setTimeout(() => {
+    broadcastTimer = null;
+    const data = 'event: state\ndata: ' + JSON.stringify(publicState()) + '\n\n';
+    for (const res of clients) res.write(data);
+  }, 200);
+}
+store.bus.on('change', broadcast);
+
+// ---------- folders ----------
+
+function samePath(a, b) {
+  const n = (p) => path.resolve(p).toLowerCase();
+  return n(a) === n(b);
+}
+
+function uniqueFolderName(base) {
+  let name = base;
+  let n = 2;
+  while (store.db.folders.some((f) => f.name.toLowerCase() === name.toLowerCase())) name = base + '-' + n++;
+  return name;
+}
+
+async function addFolder(input) {
+  input = str(input, 1000).replace(/^"(.*)"$/, '$1');
+  if (!input) throw bad('Enter a folder path or a GitHub URL');
+  let dir;
+  if (git.isUrl(input)) {
+    const slug = git.parseSlug(input);
+    const name = (slug ? slug.split('/')[1] : path.basename(input).replace(/\.git$/, '')) || 'repo';
+    dir = path.join(WORKSPACE, name);
+    const existing = await git.inspect(dir);
+    if (!existing.exists) {
+      try { await git.clone(input, dir); } catch (e) { throw bad('Could not clone ' + input + ': ' + e.message); }
+    } else if (!existing.isRepo) {
+      throw bad('workspace/' + name + ' already exists and is not a git repo');
+    }
+  } else {
+    dir = path.resolve(input);
+  }
+  const info = await git.inspect(dir);
+  if (!info.exists) throw bad('Folder not found: ' + dir);
+  if (!info.isRepo) throw bad('"' + dir + '" is not a git repo. Each folder needs its own repo (run git init, or use the repo folder).');
+
+  const found = store.db.folders.find((f) => samePath(f.path, dir));
+  if (found) return found;
+  const folder = {
+    id: store.id('f'),
+    name: uniqueFolderName(path.basename(dir)),
+    path: dir,
+    repoRoot: info.root,
+    remote: info.remote,
+    slug: info.slug,
+    defaultBranch: info.defaultBranch,
+    addedAt: Date.now()
+  };
+  store.db.folders.push(folder);
+  store.save();
+  return folder;
+}
+
+function validFolderIds(ids) {
+  if (!Array.isArray(ids)) return [];
+  return Array.from(new Set(ids.filter((id) => store.folder(id))));
+}
+
+// ---------- routes ----------
+
+const routes = [];
+function route(method, pattern, handler) { routes.push({ method, pattern, handler }); }
+
+function getTask(id) {
+  const t = store.task(id);
+  if (!t) throw new HttpError(404, 'Task not found');
+  return t;
+}
+
+route('GET', /^\/api\/state$/, () => publicState());
+
+route('GET', /^\/api\/events$/, (req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
+  res.write('event: state\ndata: ' + JSON.stringify(publicState()) + '\n\n');
+  clients.add(res);
+  const ping = setInterval(() => res.write(': ping\n\n'), 20000);
+  req.on('close', () => { clearInterval(ping); clients.delete(res); });
+  return undefined;
+});
+
+route('POST', /^\/api\/folders$/, async (req) => {
+  const body = await readBody(req);
+  return { folder: await addFolder(body.input) };
+});
+
+route('PATCH', /^\/api\/folders\/([\w-]+)$/, async (req, res, m) => {
+  const f = store.folder(m[1]);
+  if (!f) throw new HttpError(404, 'Folder not found');
+  const body = await readBody(req);
+  const name = str(body.name, 60);
+  if (name) f.name = name;
+  store.save();
+  return { folder: f };
+});
+
+route('DELETE', /^\/api\/folders\/([\w-]+)$/, (req, res, m) => {
+  const f = store.folder(m[1]);
+  if (!f) throw new HttpError(404, 'Folder not found');
+  const busy = store.db.tasks.some((t) => (t.status === 'doing') && (t.folderIds || []).includes(f.id));
+  if (busy) throw bad('An agent is working in this folder right now');
+  store.db.folders.splice(store.db.folders.indexOf(f), 1);
+  for (const b of store.db.boards) b.folderIds = b.folderIds.filter((id) => id !== f.id);
+  store.save();
+  return { ok: true };
+});
+
+route('POST', /^\/api\/boards$/, async (req) => {
+  const body = await readBody(req);
+  const name = str(body.name, 60);
+  const folderIds = validFolderIds(body.folderIds);
+  if (!name) throw bad('Give the board a name');
+  if (!folderIds.length) throw bad('Pick at least one folder');
+  const board = { id: store.id('b'), name, folderIds, createdAt: Date.now() };
+  store.db.boards.push(board);
+  store.save();
+  return { board };
+});
+
+route('PATCH', /^\/api\/boards\/([\w-]+)$/, async (req, res, m) => {
+  const b = store.board(m[1]);
+  if (!b) throw new HttpError(404, 'Board not found');
+  const body = await readBody(req);
+  if (body.name !== undefined) {
+    const name = str(body.name, 60);
+    if (!name) throw bad('Give the board a name');
+    b.name = name;
+  }
+  if (body.folderIds !== undefined) b.folderIds = validFolderIds(body.folderIds);
+  store.save();
+  return { board: b };
+});
+
+route('DELETE', /^\/api\/boards\/([\w-]+)$/, async (req, res, m) => {
+  const b = store.board(m[1]);
+  if (!b) throw new HttpError(404, 'Board not found');
+  if (store.db.tasks.some((t) => t.boardId === b.id && t.status === 'doing')) throw bad('An agent is still working on this board');
+  for (const t of store.db.tasks.filter((x) => x.boardId === b.id)) await runner.remove(t);
+  store.db.boards.splice(store.db.boards.indexOf(b), 1);
+  store.save();
+  return { ok: true };
+});
+
+route('POST', /^\/api\/tasks$/, async (req) => {
+  const body = await readBody(req);
+  const b = store.board(body.boardId);
+  if (!b) throw bad('Board not found');
+  const title = str(body.title, 4000);
+  if (!title) throw bad('Describe the task first');
+  let folderIds = validFolderIds(body.folderIds).filter((id) => b.folderIds.includes(id));
+  if (!folderIds.length) folderIds = b.folderIds.slice();
+  if (!folderIds.length) throw bad('Connect a folder to this board first');
+  const model = ['default', 'opus', 'sonnet', 'haiku'].includes(body.model) ? body.model : 'default';
+  const firstLine = title.split('\n')[0].slice(0, 140);
+  const t = {
+    id: store.id('t'),
+    key: 'T-' + store.db.nextTask++,
+    boardId: b.id,
+    title: firstLine,
+    details: title.length > firstLine.length ? title : '',
+    folderIds,
+    model,
+    agent: 'claude',
+    status: 'queue',
+    createdAt: Date.now(),
+    log: []
+  };
+  store.db.tasks.push(t);
+  store.log(t, 'Start', 'Task created and queued for Claude Code');
+  setImmediate(runner.tick);
+  return { task: { id: t.id, key: t.key } };
+});
+
+const ACTIONS = {
+  start: (t) => runner.startNow(t),
+  retry: (t) => runner.retry(t),
+  nudge: (t) => runner.nudge(t),
+  requeue: (t) => runner.requeue(t),
+  approve: (t) => runner.approve(t),
+  answer: (t, body) => {
+    const text = str(body.text, 2000);
+    if (!text) throw bad('Write an answer first');
+    runner.answer(t, text);
+  },
+  changes: (t, body) => {
+    const text = str(body.text, 4000);
+    if (!text) throw bad('Describe the changes first');
+    return runner.requestChanges(t, text);
+  }
+};
+
+route('POST', /^\/api\/tasks\/([\w-]+)\/(\w+)$/, async (req, res, m) => {
+  const t = getTask(m[1]);
+  const action = ACTIONS[m[2]];
+  if (!action) throw new HttpError(404, 'Unknown action');
+  const body = await readBody(req);
+  try {
+    await action(t, body);
+  } catch (e) {
+    if (e instanceof HttpError) throw e;
+    throw bad(e.message);
+  }
+  store.save();
+  return { ok: true };
+});
+
+route('DELETE', /^\/api\/tasks\/([\w-]+)$/, async (req, res, m) => {
+  await runner.remove(getTask(m[1]));
+  return { ok: true };
+});
+
+// Internal endpoints used by the ask_user MCP tool.
+route('POST', /^\/internal\/ask$/, async (req) => {
+  const body = await readBody(req);
+  if (!runner.checkSecret(body.secret)) throw new HttpError(403, 'Forbidden');
+  const question = str(body.question, 1000);
+  if (!question) throw bad('Empty question');
+  const options = Array.isArray(body.options) ? body.options.map((o) => str(o, 200)).filter(Boolean).slice(0, 6) : [];
+  try {
+    return { id: runner.ask(body.task, { question, why: str(body.why, 600), options }) };
+  } catch (e) {
+    throw bad(e.message);
+  }
+});
+
+route('POST', /^\/internal\/answer$/, async (req) => {
+  const body = await readBody(req);
+  if (!runner.checkSecret(body.secret)) throw new HttpError(403, 'Forbidden');
+  return runner.waitAnswer(str(body.id, 60), 25000);
+});
+
+// ---------- server ----------
+
+function serveStatic(req, res, pathname) {
+  const rel = pathname === '/' ? 'index.html' : decodeURIComponent(pathname.slice(1));
+  const file = path.join(PUBLIC, rel);
+  if (!file.startsWith(PUBLIC + path.sep) && file !== PUBLIC) return false;
+  if (!fs.existsSync(file) || !fs.statSync(file).isFile()) return false;
+  res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
+  fs.createReadStream(file).pipe(res);
+  return true;
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+  try {
+    for (const r of routes) {
+      if (r.method !== req.method) continue;
+      const m = r.pattern.exec(url.pathname);
+      if (!m) continue;
+      const out = await r.handler(req, res, m);
+      if (out !== undefined) sendJson(res, 200, out);
+      return;
+    }
+    if (req.method === 'GET' && serveStatic(req, res, url.pathname)) return;
+    throw new HttpError(404, 'Not found');
+  } catch (e) {
+    const status = e.status || 500;
+    if (status === 500) console.error(e);
+    if (!res.headersSent) sendJson(res, status, { error: e.message || 'Server error' });
+    else res.end();
+  }
+});
+
+store.load();
+runner.setPort(PORT);
+runner.recover();
+store.save();
+
+server.listen(PORT, HOST, () => {
+  console.log('Taskpilot is running at http://localhost:' + PORT);
+  if (!process.env.GITHUB_TOKEN) console.log('No GITHUB_TOKEN set: branches are pushed, pull requests are opened from a link.');
+});
+setInterval(runner.tick, 2000);
+
+function exit() {
+  runner.shutdown();
+  try { store.flush(); } catch (e) { /* ignore */ }
+  process.exit(0);
+}
+process.on('SIGINT', exit);
+process.on('SIGTERM', exit);

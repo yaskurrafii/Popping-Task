@@ -200,7 +200,7 @@ async function start(t, opts) {
   // session's variables so the agent uses the normal `claude` login.
   if (env.CLAUDECODE) {
     for (const k of Object.keys(env)) {
-      if (k === 'CLAUDECODE' || k === 'CLAUDE_PID' || /^CLAUDE_AGENT_SDK_/.test(k) ||
+      if (k === 'CLAUDECODE' || k === 'CLAUDE_PID' || k === 'ANTHROPIC_BASE_URL' || /^CLAUDE_AGENT_SDK_/.test(k) ||
           /^CLAUDE_CODE_(ENTRYPOINT|SESSION_|HOST_|MESSAGING_|CHILD_|SDK_|ACCOUNT_|ORGANIZATION_|USER_EMAIL|DESKTOP_|EMIT_|ENABLE_|DISABLE_|EAGER_|REPORT_|SIMPLE|STARTUP_|TERMINAL_)/.test(k)) {
         delete env[k];
       }
@@ -444,6 +444,9 @@ async function cleanup(t) {
   for (const wt of t.worktrees || []) {
     try { await git.removeWorktree(wt.repoRoot, wt.path); } catch (e) { console.error('[runner] could not remove worktree', wt.path, e.message); }
   }
+  // Drop the task's now-empty worktree folder and its MCP config.
+  try { fs.rmdirSync(path.join(TP_DIR, 'worktrees', t.key)); } catch (e) { /* not empty or missing */ }
+  try { fs.unlinkSync(path.join(TP_DIR, 'mcp', t.key + '.json')); } catch (e) { /* missing */ }
 }
 
 // ---------- user actions ----------

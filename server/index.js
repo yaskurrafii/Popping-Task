@@ -13,7 +13,7 @@ const runner = require('./runner');
 
 const PORT = parseInt(process.env.PORT || '4321', 10);
 const HOST = process.env.HOST || '127.0.0.1';
-const PUBLIC = path.join(ROOT, 'public');
+const WEB = path.join(ROOT, 'web');
 const WORKSPACE = path.join(ROOT, 'workspace');
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -331,8 +331,8 @@ route('POST', /^\/internal\/answer$/, async (req) => {
 
 function serveStatic(req, res, pathname) {
   const rel = pathname === '/' ? 'index.html' : decodeURIComponent(pathname.slice(1));
-  const file = path.join(PUBLIC, rel);
-  if (!file.startsWith(PUBLIC + path.sep) && file !== PUBLIC) return false;
+  const file = path.join(WEB, rel);
+  if (!file.startsWith(WEB + path.sep) && file !== WEB) return false;
   if (!fs.existsSync(file) || !fs.statSync(file).isFile()) return false;
   res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
   fs.createReadStream(file).pipe(res);

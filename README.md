@@ -45,6 +45,13 @@ There are no npm dependencies. Optional settings go in `.env` (copy `.env.exampl
 4. When the agent is done, Taskpilot commits, pushes, and opens a PR, and the task moves to **Needs your review**.
 5. Review the PR. Then click **Approve & merge** (with a token) or **Mark as done**, or use **Ask for changes** to send the agent back to work on the same branch.
 
+## Project layout
+
+```
+server/   Backend: API, live updates, runs claude -p, git and GitHub
+web/      Frontend: index.html, app.css, app.js (served by the backend)
+```
+
 ## Safety notes
 
 - The agent runs on your machine with your Claude Code login, and may run shell commands (`Bash`) inside the task worktree. Only give it repos you are fine with an agent changing. To limit this, set `CLAUDE_ALLOWED_TOOLS`.

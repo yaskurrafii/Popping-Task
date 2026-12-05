@@ -16,8 +16,14 @@
         <div class="logo"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 11l3 3 8-8"/><path d="M20 12v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9"/></svg></div>
         <span class="brand-name">Taskpilot</span>
       </div>
-      <div class="badges" id="header-badges"></div>
+      <div class="topbar-right">
+        <div class="badges" id="header-badges"></div>
+        <button type="button" class="btn-light sm" data-action="open-devices" aria-haspopup="dialog"><span id="devices-btn-text">Devices</span></button>
+        <button type="button" class="btn-text" data-action="logout" id="logout-btn" hidden>Log out</button>
+      </div>
     </header>
+
+    <div id="limit-banners" class="banners"></div>
 
     <div class="banner" id="conn-banner" hidden>Lost connection to the Taskpilot server. Reconnecting…</div>
 
@@ -55,10 +61,13 @@
             </div>
             <div class="panel" id="folder-panel" hidden>
               <form class="row-form" data-form="connect-folder">
+                <label for="folder-device" class="label">Device</label>
+                <select id="folder-device" class="input select"></select>
                 <label for="folder-input" class="label">Folder path or GitHub URL</label>
                 <input id="folder-input" type="text" class="input" autocomplete="off" placeholder="C:\projects\web  or  https://github.com/you/api">
                 <button type="submit" class="btn-dark">Connect</button>
               </form>
+              <p class="small muted" id="folder-nodevice" hidden style="margin:0">No devices yet. Use Devices in the header to add one.</p>
               <p class="form-error" id="folder-error" hidden></p>
               <div id="folder-suggestions" class="chip-row"></div>
             </div>
@@ -115,6 +124,8 @@
           <legend class="label strong">Folders <span class="muted">· pick at least one</span></legend>
           <div id="board-folder-options" class="option-list"></div>
           <form class="row-form" data-form="modal-folder">
+            <label for="modal-folder-device" class="sr-only">Device</label>
+            <select id="modal-folder-device" class="input select"></select>
             <label for="modal-folder-input" class="sr-only">Add a folder path or GitHub URL</label>
             <input id="modal-folder-input" type="text" class="input" autocomplete="off" placeholder="Add a folder: local path or GitHub URL">
             <button type="submit" class="btn-light" id="modal-folder-btn">Add</button>
@@ -139,6 +150,7 @@
         <div class="tm-headinfo">
           <div class="chip-row" id="tm-meta"></div>
           <h2 id="tm-title" class="h2"></h2>
+          <p class="wait-note small" id="tm-waiting" hidden></p>
           <div class="chip-row" id="tm-folders"></div>
         </div>
         <button type="button" class="icon-btn" data-action="close-task" aria-label="Close activity">
@@ -157,7 +169,7 @@
           <p class="q-text" id="tm-q-text"></p>
           <p class="small muted" id="tm-q-why"></p>
           <div class="option-list" id="tm-q-options"></div>
-          <form class="row-form" data-form="answer">
+          <form class="row-form" data-form="answer" id="tm-q-form">
             <label for="answer-input" class="sr-only">Your answer</label>
             <input id="answer-input" type="text" class="input" autocomplete="off" placeholder="Or type your own answer…">
             <button type="submit" class="btn-ask">Send answer</button>
@@ -188,6 +200,45 @@
       </div>
     </div>
   </div>
+</div>
+<!-- Devices popup -->
+<div class="overlay" id="devices-modal" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="devices-title">
+    <div class="dialog-head">
+      <div>
+        <h2 id="devices-title" class="h2">Devices</h2>
+        <p class="muted small">Each device runs Claude Code on its own folders and reports back here.</p>
+      </div>
+      <button type="button" class="icon-btn" data-action="close-devices" aria-label="Close">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="dialog-body">
+      <div id="device-list" class="device-list"></div>
+      <div class="pair-box" id="pair-box" hidden>
+        <div class="pair-code" id="pair-code" aria-live="polite"></div>
+        <div class="small muted" id="pair-count"></div>
+        <p class="small" style="margin:0">On the device, run start-runner.cmd and enter this code</p>
+      </div>
+      <p class="form-error" id="devices-error" hidden></p>
+    </div>
+    <div class="dialog-foot">
+      <span></span>
+      <button type="button" class="btn-primary" data-action="add-device" id="add-device-btn">Add device</button>
+    </div>
+  </div>
+</div>
+
+<!-- Login -->
+<div class="login" id="login" hidden>
+  <form class="login-card" data-form="login">
+    <div class="logo"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 11l3 3 8-8"/><path d="M20 12v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9"/></svg></div>
+    <h1 class="h2">Log in to Taskpilot</h1>
+    <label for="login-password" class="label strong">Password</label>
+    <input id="login-password" type="password" class="input lg" autocomplete="current-password" required>
+    <p class="form-error" id="login-error" hidden></p>
+    <button type="submit" class="btn-primary">Log in</button>
+  </form>
 </div>
 <script src="app.js"></script>
 </body>

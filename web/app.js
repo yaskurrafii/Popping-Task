@@ -26,6 +26,7 @@ const STATUS = {
   queue: ['Queued', '#EFEFEA', '#3E424A'],
   doing: ['Agent working', '#E4EAFC', '#1C3A9E'],
   failed: ['Stopped', '#FCEFEC', '#A3321A'],
+  paused: ['Paused', '#FBF1D9', '#7A4F0A'],
   review: ['Needs your review', '#FBEBDF', '#8A3B10'],
   done: ['Done', '#E3F3E8', '#1D6B3A']
 };
@@ -55,8 +56,16 @@ const ui = {
   openTask: null,
   targets: new Set(),
   model: storageGet('tp.model') || 'default',
-  busy: false
+  busy: false,
+  devicesPanel: false,
+  pairBase: 0,
+  pair: null,            // {code, expiresAt} from the last Add device
+  folderDevice: null,    // device picked for Connect folder (board panel)
+  modalDevice: null,     // device picked in the New board modal
+  passwordSet: false
 };
+let es = null;           // the SSE connection
+let loginShown = false;
 
 function storageGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
 function storageSet(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* ignore */ } }
@@ -79,6 +88,48 @@ function dur(x) {
   if (x < 3600) return Math.floor(x / 60) + ' min';
   return Math.floor(x / 3600) + ' h ' + Math.floor((x % 3600) / 60) + ' min';
 }
+// Replace an element's HTML only when it changed (keeps focus and open dropdowns during re-renders).
+function setHtml(el, html) {
+  if (el._html === html) return;
+  el._html = html;
+  el.innerHTML = html;
+}
+function device(id) { return id && S ? (S.devices || []).find((d) => d.id === id) : null; }
+function hhmm(ts) {
+  const d = new Date(ts);
+  return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+}
+// null when the task's device can take commands, else the reason (used as the button title).
+function blocked(t) {
+  if (!t.deviceId) return 'Needs a device';
+  const d = device(t.deviceId);
+  if (!d) return 'Device removed';
+  return d.online ? null : d.name + ' is offline';
+}
+function lockAttr(t) {
+  const why = blocked(t);
+  return why ? ' disabled title="' + esc(why) + '"' : '';
+}
+// The reset time as the runner's note words it (the hub's own "until" has a minute of margin added).
+function limitTime(d) {
+  const m = /resumes at (\d\d:\d\d)/.exec(d.limit.note || '');
+  return m ? m[1] : d.limit.until ? hhmm(d.limit.until) : '';
+}
+function limitActive(d) { return !!d.limit && !(d.limit.until && d.limit.until <= now()); }
+function folderDevice(f) { return f && f.deviceId ? device(f.deviceId) : null; }
+function offlineText(d) { return 'Offline · ' + (d.lastSeenAt ? 'last seen ' + ago(d.lastSeenAt) : 'never connected'); }
+function deviceOptions(selected) {
+  const list = S.devices || [];
+  if (!list.length) return '<option value="">No devices yet</option>';
+  return list.map((d) => '<option value="' + esc(d.id) + '"' + (d.online ? '' : ' disabled') + (d.id === selected ? ' selected' : '') + '>' +
+    esc(d.name + (d.online ? '' : ' (offline)')) + '</option>').join('');
+}
+// The picked device if it is still online, else the first online one.
+function pickDevice(current) {
+  const list = S.devices || [];
+  const cur = list.find((d) => d.id === current && d.online);
+  return (cur || list.find((d) => d.online) || list[0] || {}).id || null;
+}
 function folder(id) { return S.folders.find((f) => f.id === id); }
 function board() { return S && S.boards.find((b) => b.id === ui.board); }
 function task(id) { return S && S.tasks.find((t) => t.id === id); }
@@ -91,18 +142,21 @@ function lastWork(t) {
 // live | ask | stuck | starting, or the plain status
 function health(t) {
   if (t.status !== 'doing') return t.status;
+  const d = device(t.deviceId);
+  if (d && !d.online) return 'offline';
   if (t.question) return 'ask';
   if (!S.running.includes(t.id)) return 'starting';
   const last = t.lastActivityAt || t.startedAt;
   return (now() - last) / 1000 > S.config.stuckAfterSec ? 'stuck' : 'live';
 }
 
-function columnOf(t) { return t.status === 'failed' ? 'doing' : t.status; }
+function columnOf(t) { return t.status === 'failed' || t.status === 'paused' ? 'doing' : t.status; }
 
 async function api(method, url, body) {
   const res = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
   let data = {};
   try { data = await res.json(); } catch (e) { /* empty */ }
+  if (res.status === 401 && url !== '/api/login') showLogin();
   if (!res.ok) throw new Error(data.error || 'Request failed (' + res.status + ')');
   return data;
 }
@@ -129,12 +183,20 @@ function renderHeader() {
   const asks = S.tasks.filter((t) => health(t) === 'ask').length;
   const stuck = S.tasks.filter((t) => health(t) === 'stuck').length;
   const review = S.tasks.filter((t) => t.status === 'review').length;
+  const paused = S.tasks.filter((t) => t.status === 'paused').length;
   let html = '';
   if (asks) html += '<span class="badge purple">' + ICON.q + asks + (asks === 1 ? ' question' : ' questions') + ' waiting for you</span>';
   html += '<span class="badge green"><span class="dot' + (live ? ' live' : '') + '" style="background:#23894A"></span>' + live + (live === 1 ? ' agent' : ' agents') + ' working</span>';
   if (stuck) html += '<span class="badge orange"><span class="dot" style="background:#C2581F"></span>' + stuck + ' may be stuck</span>';
+  if (paused) html += '<span class="badge amber">' + ICON.warn + paused + ' paused</span>';
   if (review) html += '<span class="badge grey">' + review + ' to review</span>';
-  $('#header-badges').innerHTML = html;
+  setHtml($('#header-badges'), html);
+  const limited = (S.devices || []).filter(limitActive);
+  setHtml($('#limit-banners'), limited.map((d) => '<div class="banner amber" role="status">' + ICON.warn + '<span>' + esc(d.name) + ': Claude limit reached, ' +
+    (limitTime(d) ? 'resumes ' + limitTime(d) : 'checking again soon') + '</span></div>').join(''));
+  const online = (S.devices || []).filter((d) => d.online).length;
+  $('#devices-btn-text').textContent = 'Devices · ' + online + '/' + (S.devices || []).length + ' online';
+  $('#logout-btn').hidden = !ui.passwordSet;
 }
 
 function renderBoards() {
@@ -168,8 +230,10 @@ function renderMain() {
   const chips = b.folderIds.map((id) => {
     const f = folder(id);
     if (!f) return '';
+    const dev = folderDevice(f);
     return '<span class="fchip" title="' + esc(f.path) + '">' + ICON.folder + esc(f.name) +
       (f.slug ? ' <small>' + esc(f.slug) + '</small>' : ' <small>no GitHub remote</small>') +
+      ' <small>' + esc(f.deviceRemoved ? 'device removed' : dev ? dev.name : f.deviceId ? 'device removed' : 'no device') + '</small>' +
       '<button type="button" data-action="disconnect-folder" data-id="' + f.id + '" aria-label="Disconnect folder ' + esc(f.name) + '">' + ICON.x + '</button></span>';
   }).join('');
   $('#board-folders').innerHTML = chips || '<span class="warn-chip">No folders connected. Add at least one so agents can work.</span>';
@@ -177,6 +241,11 @@ function renderMain() {
   $('#folder-panel').hidden = !ui.folderPanel;
   $('#folder-panel-btn').setAttribute('aria-expanded', String(ui.folderPanel));
   const others = S.folders.filter((f) => !b.folderIds.includes(f.id));
+  ui.folderDevice = pickDevice(ui.folderDevice);
+  setHtml($('#folder-device'), deviceOptions(ui.folderDevice));
+  $('#folder-device').disabled = !(S.devices || []).length;
+  $('#folder-input').disabled = !ui.folderDevice;
+  $('#folder-nodevice').hidden = !!(S.devices || []).length;
   $('#folder-suggestions').innerHTML = others.length
     ? '<span class="small muted">Or reuse a folder you already added:</span>' + others.map((f) =>
       '<button type="button" class="suggest" data-action="connect-existing" data-id="' + f.id + '">' + ICON.plus + esc(f.name) + '</button>').join('')
@@ -188,7 +257,9 @@ function renderMain() {
     const f = folder(id);
     if (!f) return '';
     const on = ui.targets.has(id);
-    return '<button type="button" class="pill' + (on ? ' on' : '') + '" aria-pressed="' + on + '" data-action="toggle-target" data-id="' + id + '">' + esc(f.name) + '</button>';
+    const dev = folderDevice(f);
+    return '<button type="button" class="pill' + (on ? ' on' : '') + '" aria-pressed="' + on + '" data-action="toggle-target" data-id="' + id + '"' +
+      (dev ? ' title="' + esc(dev.name) + '"' : '') + '>' + esc(f.name) + '</button>';
   }).join('');
   $('#target-hint').textContent = ui.targets.size ? '' : '(all)';
   $('#model-pills').innerHTML = MODELS.map(([k, label]) =>
@@ -210,7 +281,16 @@ function renderColumns() {
 }
 
 function folderTags(t) {
-  return (t.folderIds || []).map((id) => '<span class="tag">' + esc((folder(id) || { name: '?' }).name) + '</span>').join('');
+  const d = device(t.deviceId);
+  return (t.folderIds || []).map((id) => '<span class="tag">' + esc((folder(id) || { name: '?' }).name) + '</span>').join('') +
+    (d ? '<span class="tag dev">' + esc(d.name) + '</span>' : '');
+}
+function pauseText(t) {
+  const p = t.pause || {};
+  if (p.kind === 'network') return 'Reconnecting';
+  const d = device(t.deviceId);
+  if (p.kind === 'limit') return p.note || (d ? 'Claude limit reached on ' + d.name + (p.until ? ', resumes at ' + hhmm(p.until) : '') : 'Claude limit reached');
+  return p.note || 'Paused';
 }
 
 function card(t) {
@@ -228,12 +308,17 @@ function card(t) {
   } else if (h === 'stuck') {
     box = '<span class="mini stuck-box"><span class="mini-title orange-c">' + ICON.warn + 'No activity for ' + dur(secs(t.lastActivityAt)) + '</span>' +
       (last ? '<span class="mini-text">Last step: ' + esc(last.text) + '</span>' : '') + '</span>';
+  } else if (h === 'offline') {
+    box = '<span class="mini wait-box"><span class="mini-title">' + ICON.warn + esc(t.waiting || 'Device offline') + '</span>' + (last ? '<span class="mini-text">Last step: ' + esc(last.text) + '</span>' : '') + '</span>';
+  } else if (h === 'paused') {
+    const lim = !t.pause || t.pause.kind === 'limit';
+    box = '<span class="mini pause-box"><span class="mini-title amber-c">' + ICON.warn + (lim ? 'Paused: usage limit' : 'Paused') + '</span><span class="mini-text">' + esc(pauseText(t)) + '</span></span>';
   } else if (h === 'failed') {
     box = '<span class="mini fail-box"><span class="mini-title red-c">' + ICON.warn + 'Agent stopped</span><span class="mini-text">' + esc(t.error || '') + '</span></span>';
   }
 
   let note = '';
-  if (t.status === 'queue') note = t.hold ? 'On hold. Click Start when ready.' : 'Waiting for a free agent';
+  if (t.status === 'queue') note = t.hold ? 'On hold. Click Start when ready.' : t.waiting ? '' : 'Waiting for a free agent';
   if (t.status === 'review') {
     const prs = (t.worktrees || []).filter((w) => w.prUrl || w.compareUrl).length;
     const errs = (t.worktrees || []).filter((w) => w.error).length;
@@ -242,14 +327,17 @@ function card(t) {
   if (t.status === 'done') note = 'Done ' + ago(t.doneAt);
 
   let action = '';
-  if (t.status === 'queue') action = '<button type="button" class="link-btn" data-action="task-start" data-id="' + t.id + '">Start' + ICON.arrow + '</button>';
-  if (t.status === 'review') action = '<button type="button" class="link-btn" data-action="task-approve" data-id="' + t.id + '">' + (S.config.hasGithubToken ? 'Approve &amp; merge' : 'Mark done') + ICON.arrow + '</button>';
-  if (t.status === 'failed') action = '<button type="button" class="link-btn" data-action="task-retry" data-id="' + t.id + '">Retry' + ICON.arrow + '</button>';
+  const lk = lockAttr(t);
+  if (t.status === 'queue') action = '<button type="button" class="link-btn" data-action="task-start" data-id="' + t.id + '"' + lk + '>Start' + ICON.arrow + '</button>';
+  if (t.status === 'review') action = '<button type="button" class="link-btn" data-action="task-approve" data-id="' + t.id + '"' + lk + '>Approve' + ICON.arrow + '</button>';
+  if (t.status === 'failed') action = '<button type="button" class="link-btn" data-action="task-retry" data-id="' + t.id + '"' + lk + '>Retry' + ICON.arrow + '</button>';
+  if (t.status === 'paused' && t.pause && t.pause.kind === 'limit') action = '<button type="button" class="link-btn" data-action="task-resume" data-id="' + t.id + '"' + lk + '>Resume now' + ICON.arrow + '</button>';
 
-  const cls = h === 'ask' ? ' ask' : h === 'stuck' ? ' stuck' : h === 'failed' ? ' failed' : '';
+  const cls = h === 'ask' ? ' ask' : h === 'stuck' ? ' stuck' : h === 'failed' ? ' failed' : h === 'paused' ? ' paused' : '';
   return '<article class="card' + cls + '">' +
     '<button type="button" class="card-main" data-action="open-task" data-id="' + t.id + '" aria-haspopup="dialog" aria-label="Open activity for ' + esc(t.key + ': ' + t.title) + '">' +
     '<span class="card-top"><span class="card-title">' + esc(t.title) + '</span><span class="card-key">' + esc(t.key) + '</span></span>' +
+    (t.waiting && h !== 'offline' ? '<span class="card-wait">' + esc(t.waiting) + '</span>' : '') +
     '<span class="chip-row" style="gap:4px"><span class="tag agent">Claude Code' + (t.model && t.model !== 'default' ? ' · ' + esc(t.model) : '') + '</span>' + folderTags(t) + '</span>' +
     box + (note ? '<span class="card-note">' + esc(note) + '</span>' : '') + '</button>' +
     '<div class="card-foot"><span class="steps">' + ICON.list + (t.log || []).length + ' steps</span>' + action + '</div></article>';
@@ -263,8 +351,12 @@ function renderBoardModal() {
     const used = S.boards.filter((b) => b.folderIds.includes(f.id)).map((b) => b.name);
     return '<button type="button" class="option' + (on ? ' on' : '') + '" role="checkbox" aria-checked="' + on + '" data-action="toggle-modal-folder" data-id="' + f.id + '">' +
       '<span class="checkbox">' + (on ? ICON.check : '') + '</span>' + ICON.folder +
-      '<span class="option-text"><b>' + esc(f.name) + '</b><span>' + esc((f.slug || f.path) + (used.length ? ' · used in ' + used.join(', ') : '')) + '</span></span></button>';
+      '<span class="option-text"><b>' + esc(f.name) + '</b><span>' + esc((f.slug || f.path) + (folderDevice(f) ? ' · ' + folderDevice(f).name : '') + (used.length ? ' · used in ' + used.join(', ') : '')) + '</span></span></button>';
   }).join('');
+  ui.modalDevice = pickDevice(ui.modalDevice);
+  setHtml($('#modal-folder-device'), deviceOptions(ui.modalDevice));
+  $('#modal-folder-device').disabled = !(S.devices || []).length;
+  $('#modal-folder-input').disabled = !ui.modalDevice;
   $('#board-folder-options').innerHTML = opts || '<p class="small muted" style="margin:0">No folders yet. Add one below: a local folder that is a git repo, or a GitHub URL to clone.</p>';
   updateBoardHint();
 }
@@ -277,9 +369,11 @@ function updateBoardHint() {
   if (!nameOk && !n) msg = 'Add a name and pick a folder';
   else if (!nameOk) msg = 'Add a board name';
   else if (!n) msg = 'Pick at least one folder';
+  const mixed = new Set(Array.from(ui.modalFolders).map((id) => (folder(id) || {}).deviceId)).size > 1;
+  if (mixed) msg = 'Pick folders from one device';
   hint.textContent = msg;
-  hint.className = nameOk && n ? 'hint-ok' : 'hint-warn';
-  $('#create-board-btn').disabled = !(nameOk && n) || ui.busy;
+  hint.className = nameOk && n && !mixed ? 'hint-ok' : 'hint-warn';
+  $('#create-board-btn').disabled = !(nameOk && n) || mixed || ui.busy;
 }
 
 function openBoardModal() {
@@ -287,6 +381,7 @@ function openBoardModal() {
   ui.modalFolders = new Set();
   $('#board-name-input').value = '';
   $('#modal-folder-input').value = '';
+  ui.modalDevice = null;
   showError($('#modal-folder-error'), '');
   $('#board-modal').hidden = false;
   renderBoardModal();
@@ -323,6 +418,11 @@ function renderTaskModal() {
 
   $('#tm-meta').innerHTML = '<span class="small muted">' + esc(t.key) + '</span><span class="status-pill" style="background:' + st[1] + ';color:' + st[2] + '">' + st[0] + '</span>';
   $('#tm-title').textContent = t.title;
+  $('#tm-waiting').textContent = t.waiting || '';
+  $('#tm-waiting').hidden = !t.waiting;
+  const lk = lockAttr(t);
+  const lkOn = !!blocked(t);
+  const lkTitle = blocked(t) || '';
   $('#tm-folders').innerHTML = '<span class="tag agent">Claude Code' + (t.model && t.model !== 'default' ? ' · ' + esc(t.model) : '') + '</span>' + folderTags(t) +
     (t.branch ? '<span class="tag" style="font-family:var(--mono)">' + esc(t.branch) + '</span>' : '');
 
@@ -339,6 +439,7 @@ function renderTaskModal() {
       $('#tm-q-options').innerHTML = optsHtml;
       $('#tm-q-options').dataset.qid = q.id;
     }
+    for (const b of $('#tm-q-options').querySelectorAll('button')) { b.disabled = lkOn; b.title = lkTitle; }
   }
 
   // status box
@@ -352,14 +453,22 @@ function renderTaskModal() {
   } else if (h === 'stuck') {
     box = '<div class="box stuck-b"><span class="box-title orange-c">' + ICON.warn + 'May be stuck: no activity for ' + dur(secs(t.lastActivityAt)) + '</span>' +
       '<p>The last thing the agent did was <strong>' + esc(last ? last.text : 'start') + '</strong>. It has not reported anything since.</p>' +
-      '<div class="chip-row"><button type="button" class="btn-dark" data-action="task-nudge" data-id="' + t.id + '">Nudge agent</button>' +
-      '<button type="button" class="btn-light" data-action="task-requeue" data-id="' + t.id + '">Move back to queue</button></div></div>';
+      '<div class="chip-row"><button type="button" class="btn-dark" data-action="task-nudge" data-id="' + t.id + '"' + lk + '>Nudge agent</button>' +
+      '<button type="button" class="btn-light" data-action="task-requeue" data-id="' + t.id + '"' + lk + '>Move back to queue</button></div></div>';
+  } else if (h === 'offline') {
+    box = '<div class="box wait-b"><span class="box-title">' + ICON.warn + esc(t.waiting || 'Device offline') + '</span>' +
+      '<p>The agent keeps going on the device. This page catches up when it reconnects.' + (last ? ' Last step seen: <strong>' + esc(last.text) + '</strong>.' : '') + '</p></div>';
+  } else if (h === 'paused') {
+    const lim = !t.pause || t.pause.kind === 'limit';
+    box = '<div class="box pause-b"><span class="box-title amber-c">' + ICON.warn + (lim ? 'Paused: usage limit' : 'Paused') + '</span><p>' + esc(pauseText(t)) + '</p>' +
+      (lim ? '<div class="chip-row"><button type="button" class="btn-dark" data-action="task-resume" data-id="' + t.id + '"' + lk + '>Resume now</button>' +
+        '<button type="button" class="btn-light" data-action="task-requeue" data-id="' + t.id + '"' + lk + '>Move back to queue</button></div>' : '') + '</div>';
   } else if (h === 'failed') {
     box = '<div class="box fail-b"><span class="box-title red-c">' + ICON.warn + 'The agent stopped</span><p class="mono">' + esc(t.error || '') + '</p>' +
-      '<div class="chip-row"><button type="button" class="btn-dark" data-action="task-retry" data-id="' + t.id + '">Retry</button></div></div>';
+      '<div class="chip-row"><button type="button" class="btn-dark" data-action="task-retry" data-id="' + t.id + '"' + lk + '>Retry</button></div></div>';
   } else if (h === 'queue') {
     box = '<div class="box"><p>' + (t.hold ? 'On hold. ' : 'Waiting for a free agent slot (' + S.config.maxConcurrent + ' at a time). ') + 'Activity shows up here as soon as Claude Code picks this task up.</p>' +
-      '<div class="chip-row"><button type="button" class="btn-dark" data-action="task-start" data-id="' + t.id + '">Start now</button></div></div>';
+      '<div class="chip-row"><button type="button" class="btn-dark" data-action="task-start" data-id="' + t.id + '"' + lk + '>Start now</button></div></div>';
   } else if (h === 'review' || h === 'done') {
     const rows = (t.worktrees || []).map((w) => {
       let right = '';
@@ -374,13 +483,13 @@ function renderTaskModal() {
     box = '<div class="box"><span class="box-title">' + (h === 'review' ? 'Claude Code finished. Check the changes, then approve' : 'Done') + '</span>' +
       (t.summary ? '<pre class="summary">' + esc(t.summary) + '</pre>' : '') +
       (rows ? '<div class="pr-list">' + rows + '</div>' : '') +
-      (h === 'review' ? '<div class="chip-row"><button type="button" class="btn-primary" data-action="task-approve" data-id="' + t.id + '">' +
-        (S.config.hasGithubToken ? 'Approve &amp; merge' : 'Mark as done') + '</button>' +
-        (S.config.hasGithubToken ? '' : '<span class="small muted">Add GITHUB_TOKEN to .env to open and merge pull requests from here.</span>') + '</div>' : '') +
+      (h === 'review' ? '<div class="chip-row"><button type="button" class="btn-primary" data-action="task-approve" data-id="' + t.id + '"' + lk + '>Approve</button>' +
+        '<span class="small muted">The device merges the pull request if it has a GitHub token.</span></div>' : '') +
       '</div>';
   }
   $('#tm-status').innerHTML = box;
   $('#tm-review').hidden = t.status !== 'review';
+  for (const sel of ['#tm-review button', '#tm-q-form button']) for (const b of document.querySelectorAll(sel)) { b.disabled = lkOn; b.title = lkTitle; }
 
   // plan
   const todos = t.todos || [];
@@ -442,15 +551,18 @@ async function run(fn, errEl) {
   }
 }
 
-async function addFolderFrom(input, errEl, btn) {
+// Asks the chosen device's runner to inspect or clone the folder (can take minutes while cloning).
+async function addFolderFrom(input, errEl, btn, deviceId) {
   const value = input.value.trim();
+  if (!deviceId) return showError(errEl, 'Add a device first');
   if (!value) return showError(errEl, 'Enter a folder path or a GitHub URL');
   const label = btn.textContent;
   btn.textContent = /^(https?:|git@)/i.test(value) ? 'Cloning…' : 'Checking…';
   btn.disabled = true;
+  for (const el of document.querySelectorAll('#folder-device, #modal-folder-device')) el.disabled = true;
   try {
     showError(errEl, '');
-    const { folder: f } = await api('POST', '/api/folders', { input: value });
+    const { folder: f } = await api('POST', '/api/folders', { deviceId, input: value });
     input.value = '';
     return f;
   } catch (e) {
@@ -459,7 +571,72 @@ async function addFolderFrom(input, errEl, btn) {
   } finally {
     btn.textContent = label;
     btn.disabled = false;
+    if (S) renderAll();
   }
+}
+
+// ---------- devices panel ----------
+
+function pairLeft() { return ui.pair ? Math.max(0, Math.round((ui.pair.expiresAt - now()) / 1000)) : 0; }
+function pairCountdown() {
+  const left = pairLeft();
+  return left ? 'Expires in ' + Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0') : 'This code has expired. Generate a new one.';
+}
+
+function renderDevices() {
+  if (!ui.devicesPanel || !S) return;
+  const list = S.devices || [];
+  setHtml($('#device-list'), list.length ? list.map((d) => {
+    const lim = limitActive(d);
+    return '<div class="device-row"><span class="dot" style="background:' + (d.online ? '#23894A' : '#8A8E96') + '" aria-hidden="true"></span>' +
+      '<div class="device-info"><b>' + esc(d.name) + '</b><span class="small muted">' + (d.online ? 'Online' : esc(offlineText(d))) +
+      ' · ' + d.running + ' running' + (d.claudeOk === false ? ' · Claude is not available on this device' : '') + '</span>' +
+      (lim ? '<span class="small amber-c">Claude limit reached' + (limitTime(d) ? ', resumes ' + limitTime(d) : ', checking again soon') + '</span>' : '') + '</div>' +
+      '<button type="button" class="btn-text danger" data-action="remove-device" data-id="' + esc(d.id) + '" aria-label="Remove ' + esc(d.name) + '">Remove</button></div>';
+  }).join('') : '<p class="muted" style="margin:0">No devices yet. Add one to start running tasks.</p>');
+  if (ui.pair && (S.devices || []).length > ui.pairBase) ui.pair = null; // the device paired: done
+  $('#pair-box').hidden = !ui.pair;
+  if (ui.pair) {
+    $('#pair-code').textContent = pairLeft() ? ui.pair.code : 'Expired';
+    $('#pair-count').textContent = pairCountdown();
+  }
+  $('#add-device-btn').textContent = ui.pair ? 'New code' : 'Add device';
+}
+
+function openDevices() {
+  ui.devicesPanel = true;
+  showError($('#devices-error'), '');
+  $('#devices-modal').hidden = false;
+  renderDevices();
+}
+function closeDevices() {
+  ui.devicesPanel = false;
+  ui.pair = null;
+  $('#devices-modal').hidden = true;
+}
+
+// ---------- login ----------
+
+function showLogin(msg) {
+  if (es) { es.close(); es = null; }
+  S = null;
+  ui.openTask = null;
+  ui.boardModal = false;
+  ui.devicesPanel = false;
+  ui.pair = null;
+  for (const id of ['task-modal', 'board-modal', 'devices-modal']) $('#' + id).hidden = true;
+  loginShown = true;
+  $('#login').hidden = false;
+  $('.page').hidden = true;
+  showError($('#login-error'), msg || '');
+  $('#login-password').value = '';
+  setTimeout(() => $('#login-password').focus(), 0);
+}
+
+function hideLogin() {
+  loginShown = false;
+  $('#login').hidden = true;
+  $('.page').hidden = false;
 }
 
 const actions = {
@@ -504,14 +681,34 @@ const actions = {
   'send-task': () => run(async () => {
     const title = $('#task-input').value.trim();
     if (!title) throw new Error('Describe the task first');
+    const b = board();
+    const ids = ui.targets.size ? Array.from(ui.targets) : b.folderIds;
+    if (new Set(ids.map((id) => (folder(id) || {}).deviceId)).size > 1) throw new Error('Pick folders from one device');
     await api('POST', '/api/tasks', { boardId: ui.board, title, folderIds: Array.from(ui.targets), model: ui.model });
     $('#task-input').value = '';
     ui.targets.clear();
   }, $('#composer-error')),
+  'open-devices': () => openDevices(),
+  'close-devices': () => closeDevices(),
+  'add-device': () => run(async () => {
+    ui.pair = await api('POST', '/api/devices/pair-code');
+    ui.pairBase = (S.devices || []).length;
+    renderDevices();
+  }, $('#devices-error')),
+  'remove-device': (el) => {
+    const d = device(el.dataset.id);
+    if (!d || !confirm('Remove ' + d.name + '? Its folders and tasks stay here but can no longer run until you pair a device again.')) return;
+    run(() => api('DELETE', '/api/devices/' + d.id), $('#devices-error'));
+  },
+  logout: async () => {
+    try { await api('POST', '/api/logout'); } catch (e) { /* ignore */ }
+    showLogin();
+  },
   'open-task': (el) => openTask(el.dataset.id),
   'close-task': () => closeTask(),
   'task-start': (el) => run(() => api('POST', '/api/tasks/' + el.dataset.id + '/start'), ui.openTask ? $('#tm-error') : null),
   'task-retry': (el) => run(() => api('POST', '/api/tasks/' + el.dataset.id + '/retry'), ui.openTask ? $('#tm-error') : null),
+  'task-resume': (el) => run(() => api('POST', '/api/tasks/' + el.dataset.id + '/resume'), ui.openTask ? $('#tm-error') : null),
   'task-nudge': (el) => run(() => api('POST', '/api/tasks/' + el.dataset.id + '/nudge'), $('#tm-error')),
   'task-requeue': (el) => run(() => api('POST', '/api/tasks/' + el.dataset.id + '/requeue'), $('#tm-error')),
   'task-approve': (el) => run(() => api('POST', '/api/tasks/' + el.dataset.id + '/approve'), ui.openTask ? $('#tm-error') : null),
@@ -550,12 +747,21 @@ document.addEventListener('submit', async (e) => {
   e.preventDefault();
   const kind = form.dataset.form;
   if (kind === 'connect-folder') {
-    const f = await addFolderFrom($('#folder-input'), $('#folder-error'), form.querySelector('button'));
+    const f = await addFolderFrom($('#folder-input'), $('#folder-error'), form.querySelector('button'), ui.folderDevice);
     const b = board();
     if (f && b && !b.folderIds.includes(f.id)) run(() => api('PATCH', '/api/boards/' + b.id, { folderIds: b.folderIds.concat(f.id) }), $('#folder-error'));
   } else if (kind === 'modal-folder') {
-    const f = await addFolderFrom($('#modal-folder-input'), $('#modal-folder-error'), $('#modal-folder-btn'));
+    const f = await addFolderFrom($('#modal-folder-input'), $('#modal-folder-error'), $('#modal-folder-btn'), ui.modalDevice);
     if (f) { ui.modalFolders.add(f.id); renderBoardModal(); }
+  } else if (kind === 'login') {
+    const password = $('#login-password').value;
+    try {
+      await api('POST', '/api/login', { password });
+      hideLogin();
+      connect();
+    } catch (err) {
+      showError($('#login-error'), err.message);
+    }
   } else if (kind === 'answer') {
     const t = task(ui.openTask);
     const text = $('#answer-input').value.trim();
@@ -565,27 +771,64 @@ document.addEventListener('submit', async (e) => {
 });
 
 $('#board-name-input').addEventListener('input', updateBoardHint);
+$('#folder-device').addEventListener('change', (e) => { ui.folderDevice = e.target.value; });
+$('#modal-folder-device').addEventListener('change', (e) => { ui.modalDevice = e.target.value; });
 $('#task-input').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) actions['send-task']();
 });
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
   if (ui.openTask) closeTask();
+  else if (ui.devicesPanel) closeDevices();
   else if (ui.boardModal) closeBoardModal();
 });
 
 // ---------- live connection ----------
 
-function connect() {
-  const es = new EventSource('/api/events');
-  es.addEventListener('state', (e) => {
-    S = JSON.parse(e.data);
-    offset = S.now - Date.now();
-    $('#conn-banner').hidden = true;
-    renderAll();
-  });
-  es.onerror = () => { $('#conn-banner').hidden = false; };
+function applyState(next) {
+  S = next;
+  offset = S.now - Date.now();
+  renderAll();
+  renderDevices();
 }
+
+function connect() {
+  if (es) es.close();
+  const src = new EventSource('/api/events');
+  es = src;
+  src.addEventListener('state', (e) => {
+    $('#conn-banner').hidden = true;
+    applyState(JSON.parse(e.data));
+  });
+  // EventSource cannot read the status code, so ask /api/me whether the session is still valid.
+  src.onerror = async () => {
+    if (es !== src) return;
+    $('#conn-banner').hidden = false;
+    try {
+      const me = await fetch('/api/me').then((r) => r.json());
+      if (es !== src) return;
+      if (me.passwordSet && !me.authed) return showLogin();
+    } catch (e) { /* hub unreachable: keep retrying */ }
+    // A failed response closes the stream for good; reopen it ourselves.
+    if (src.readyState === 2) setTimeout(() => { if (es === src && !loginShown) connect(); }, 2000);
+  };
+}
+
+async function start() {
+  try {
+    const me = await fetch('/api/me').then((r) => r.json());
+    ui.passwordSet = !!me.passwordSet;
+    if (me.passwordSet && !me.authed) return showLogin();
+  } catch (e) { /* hub unreachable: the connection banner shows */ }
+  connect();
+}
+
+// The hub only pushes state when something changes, but a device going offline is just time passing:
+// fetch the state every few seconds so Online/Offline and the disabled buttons stay current.
+setInterval(async () => {
+  if (!S || !es || es.readyState !== 1) return;
+  try { applyState(await api('GET', '/api/state')); } catch (e) { /* the stream's error handler deals with outages */ }
+}, 5000);
 
 // Refresh relative times and stuck detection every second (no inputs are re-rendered here).
 setInterval(() => {
@@ -594,6 +837,7 @@ setInterval(() => {
   renderBoards();
   if (board()) renderColumns();
   if (ui.openTask) renderTaskModal();
+  renderDevices();
 }, 1000);
 
-connect();
+start();

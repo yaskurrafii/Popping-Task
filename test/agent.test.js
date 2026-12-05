@@ -383,3 +383,34 @@ test('approve refuses to merge a PR that is not the task\'s, and merges one that
     assert.deepStrictEqual(looked, [42, 43]);
   });
 });
+
+test('a failed PR lookup keeps the number: approve waits, then merges when GitHub answers', async () => {
+  writeScript([init, { write: { file: 'r.txt', text: 'r\n' } }, result('ok'), { exit: 0 }]);
+  const merged = [];
+  let failNext = true;
+  let t;
+  await withGithub({
+    getPR: async (slug, n) => {
+      if (failNext) { failNext = false; throw new Error('GitHub 503: unavailable'); }
+      return prOf(n, t.branch);
+    },
+    createPR: async () => ({ number: 7, url: 'u' }),
+    mergePR: async (slug, n) => { merged.push([slug, n]); }
+  }, async () => {
+    t = await newTask('Flaky');
+    await until(() => t.status === 'review');
+    const local = runner.store.task(t.id);
+    local.worktrees[0].prNumber = 50; // recorded before a restart: not known to this process
+    assert.strictEqual((await action(t, 'approve')).status, 200);
+    await until(() => texts(t).includes('Could not merge'));
+    assert.deepStrictEqual(merged, []);
+    assert.strictEqual(local.status, 'review');
+    assert.strictEqual(local.worktrees[0].prNumber, 50);
+    assert.ok(texts(t).includes('Could not check pull request #50 in acme/app'));
+    assert.ok(!texts(t).some((x) => /#50 .*is not the pull request/.test(x)));
+
+    assert.strictEqual((await action(t, 'approve')).status, 200);
+    await until(() => t.status === 'done');
+    assert.deepStrictEqual(merged, [['acme/app', 50]]);
+  });
+});

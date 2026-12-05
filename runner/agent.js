@@ -123,22 +123,29 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
   const ownPRs = new Set();
   const prKey = (t, wt) => t.id + ' ' + t.branch + ' ' + String(wt.slug).toLowerCase() + '#' + wt.prNumber;
 
-  // True when wt.prNumber is this task's PR: head is t.branch in wt.slug, base is wt.base.
-  // Otherwise the number is dropped (with an Error entry) and false is returned.
+  // 'yes' when wt.prNumber is this task's PR (head is t.branch in wt.slug, base is wt.base).
+  // 'no' on a confirmed mismatch: the number is dropped, with an Error entry.
+  // 'unknown' when GitHub could not be asked (offline, rate limit…): the number is kept.
   async function trustPR(t, wt) {
-    if (ownPRs.has(prKey(t, wt))) return true;
-    let pr = null, why = '';
-    try { pr = await github.getPR(wt.slug, wt.prNumber); } catch (e) { why = e.message; }
+    if (ownPRs.has(prKey(t, wt))) return 'yes';
+    let pr;
+    try {
+      pr = await github.getPR(wt.slug, wt.prNumber);
+    } catch (e) {
+      store.log(t, 'Error', 'Could not check pull request #' + wt.prNumber + ' in ' + wt.slug, { mono: e.message });
+      return 'unknown';
+    }
     if (pr && pr.head.ref === t.branch && String(pr.head.repo).toLowerCase() === String(wt.slug).toLowerCase() && pr.base.ref === wt.base) {
       ownPRs.add(prKey(t, wt));
-      return true;
+      return 'yes';
     }
     store.log(t, 'Error', 'Pull request #' + wt.prNumber + ' in ' + wt.slug + ' is not the pull request of this task, so it is ignored',
-      { mono: why || (pr ? pr.head.repo + ':' + pr.head.ref + ' → ' + pr.base.ref : '') });
+      { mono: pr ? pr.head.repo + ':' + pr.head.ref + ' → ' + pr.base.ref : '' });
     delete wt.prNumber;
     delete wt.prUrl;
     delete wt.merged;
-    return false;
+    store.save();
+    return 'no';
   }
 
   function pick(o, keys) {
@@ -492,7 +499,9 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
         wt.pushed = true;
         store.log(t, 'PR', 'Pushed the branch to ' + wt.slug, { mono: t.branch });
         if (github.token()) {
-          if (!wt.prNumber || !(await trustPR(t, wt))) {
+          // Not checked: createPR finds this branch's PR if one exists. If that fails too, the
+          // number is kept (the error is logged below) and approve checks it again.
+          if (!wt.prNumber || (await trustPR(t, wt)) !== 'yes') {
             const pr = await github.createPR(wt.slug, t.branch, wt.base, t.key + ': ' + t.title, body);
             wt.prNumber = pr.number;
             wt.prUrl = pr.url;
@@ -587,8 +596,13 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
     for (const wt of t.worktrees || []) {
       if (wt.prNumber && !wt.merged && github.token()) {
         const n = wt.prNumber;
-        if (!(await trustPR(t, wt))) {
+        const trust = await trustPR(t, wt);
+        if (trust === 'no') {
           errors.push(wt.label + ': pull request #' + n + ' is not the pull request of this task, so it was not merged');
+          continue;
+        }
+        if (trust === 'unknown') {
+          errors.push(wt.label + ': could not check pull request #' + n + ' on GitHub, so it was not merged. Try again later');
           continue;
         }
         try {

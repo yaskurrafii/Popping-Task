@@ -25,6 +25,8 @@ npm start
 
 Open http://localhost:4321.
 
+On Windows you can also double-click `start.cmd`. Use it (or `npm.cmd start`, or `node server/index.js`) if PowerShell says "running scripts is disabled on this system" when you type `npm start`.
+
 There are no npm dependencies. Optional settings go in `.env` (copy `.env.example`):
 
 | Setting | What it does |

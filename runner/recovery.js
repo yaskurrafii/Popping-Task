@@ -37,6 +37,7 @@ async function recover({ store, agent, cfg = {}, outbox = null, error = console.
   for (const t of store.db.tasks.slice()) {
     if (t.status !== 'doing') continue; // paused tasks are left to their timers
     t.question = null; // the agent that asked it is gone
+    store.save();
     const why = problem(t);
     if (why) {
       delete t.finishing;

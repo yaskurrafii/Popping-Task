@@ -474,13 +474,26 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
 
   // t.finishing is a local marker (it is not a hub field): after a restart, recovery sees it
   // and runs finish again, without the agent.
+  // While it runs the task counts as running (runningIds/isRunning), so a hub command cannot start
+  // an agent or a second finish on the same worktree, and delete/shutdown wait for it.
   async function finish(t) {
+    if (runs.has(t.id)) return;
+    const run = { child: null, tools: new Map(), stderr: '', result: null, stopReason: null, done: false, finishing: true };
+    run.exited = new Promise((resolve) => { run.markExited = resolve; });
+    runs.set(t.id, run);
     t.finishing = true;
     store.save();
     try {
       await finishWork(t);
     } finally {
       delete t.finishing;
+      runs.delete(t.id);
+      run.markExited();
+      if (run.stopReason === 'requeue') {
+        t.status = 'queue';
+        t.hold = true;
+        store.log(t, 'You', 'You moved the task back to the queue');
+      }
       store.save();
     }
   }

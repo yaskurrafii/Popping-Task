@@ -141,8 +141,6 @@ test('finishing task only re-runs commit/push', async () => {
   assert.deepStrictEqual(invocations().filter((a) => a[0] !== 'auth'), []);
   assert.strictEqual(git(repo, 'show', 'taskpilot/t-1-job:left.txt'), 'uncommitted');
   assert.strictEqual(t.finishing, undefined);
-  // the marker is runner-local: the hub never hears about it
-  assert.ok(!runner.store.db.tasks[0].finishing);
 });
 
 test('missing worktree → failed with reason', async () => {
@@ -191,4 +189,81 @@ test('not logged in → claudeOk false and a console message', async () => {
   });
   await until(() => device.claudeOk === false);
   assert.ok(lines.includes('Claude Code is not logged in on this device. Run: claude auth login'), lines.join('|'));
+});
+
+// Start the runner with agent.<name> replaced (the rest of the agent is real).
+async function startWithAgentOverride(over) {
+  const agentLib = require('../runner/agent');
+  const orig = agentLib.create;
+  agentLib.create = (o) => Object.assign(orig(o), over);
+  try { await startRunnerNow(); } finally { agentLib.create = orig; }
+}
+
+test('a command during a slow finishing re-run starts nothing; device.running counts it; marker never reaches the hub', async () => {
+  const wt = seedTask({ finishing: true, summary: 'Did it' });
+  fs.writeFileSync(path.join(wt, 'left.txt'), 'uncommitted\n');
+  // a slow pre-commit hook keeps finish busy
+  const hook = path.join(repo, '.git', 'hooks', 'pre-commit');
+  fs.mkdirSync(path.dirname(hook), { recursive: true });
+  fs.writeFileSync(hook, '#!/bin/sh\nnode -e "setTimeout(function(){}, 2000)"\n');
+  writeScript([{ fail: 'claude must not be called' }]);
+
+  const pushed = [];
+  const outboxLib = require('../runner/outbox');
+  const origCreate = outboxLib.create;
+  outboxLib.create = (f) => { const o = origCreate(f); const p = o.push; o.push = (ev) => { pushed.push(ev); return p(ev); }; return o; };
+  try { await startRunnerNow(); } finally { outboxLib.create = origCreate; }
+
+  const t = runner.store.task('t_1');
+  assert.strictEqual(t.status, 'doing');
+  assert.ok(runner.agent.isRunning('t_1'));
+  assert.deepStrictEqual(runner.agent.runningIds(), ['t_1']);
+  await until(() => device.running === 1 || pushed.some((e) => e.type === 'device.status' && e.running === 1));
+  assert.strictEqual(pushed.find((e) => e.type === 'device.status').running, 1);
+  // the marker is on disk (for recovery) while finish runs ...
+  const onDisk = JSON.parse(fs.readFileSync(path.join(runnerDir(), 'data', 'tasks.json'), 'utf8')).tasks[0];
+  assert.strictEqual(onDisk.finishing, true);
+
+  // ... and commands arriving now do nothing
+  const payload = { task: { id: 't_1', key: 'T-1', title: 'Job', folderIds: ['f_1'], folders: [{ id: 'f_1', name: 'app', path: repo }] } };
+  await runner.commands.handle({ id: 'c1', type: 'run', taskId: 't_1', payload });
+  await runner.commands.handle({ id: 'c2', type: 'resume', taskId: 't_1', payload: {} });
+  await runner.commands.handle({ id: 'c3', type: 'nudge', taskId: 't_1', payload: {} });
+  assert.strictEqual(t.status, 'doing');
+
+  await until(() => t.status === 'review');
+  assert.deepStrictEqual(invocations().filter((a) => a[0] !== 'auth'), []);
+  assert.strictEqual(git(repo, 'rev-list', '--count', 'taskpilot/t-1-job'), '2'); // one commit, made once
+  assert.ok(!runner.agent.isRunning('t_1'));
+  // nothing sent to the hub ever mentioned the marker
+  assert.ok(!JSON.stringify(pushed).includes('finishing'), 'finishing leaked to the hub');
+});
+
+test('delete during the finishing re-run waits for it', async () => {
+  const wt = seedTask({ finishing: true, summary: 'Did it' });
+  fs.writeFileSync(path.join(wt, 'left.txt'), 'x\n');
+  const hook = path.join(repo, '.git', 'hooks', 'pre-commit');
+  fs.mkdirSync(path.dirname(hook), { recursive: true });
+  fs.writeFileSync(hook, '#!/bin/sh\nnode -e "setTimeout(function(){}, 1000)"\n');
+  await startRunnerNow();
+  await runner.commands.handle({ id: 'd1', type: 'delete', taskId: 't_1', payload: {} });
+  assert.strictEqual(runner.store.task('t_1'), null);
+  assert.ok(!fs.existsSync(wt));
+  assert.ok(!runner.agent.isRunning('t_1'));
+});
+
+test('a failing finishing re-run marks the task failed', async () => {
+  seedTask({ finishing: true });
+  await startWithAgentOverride({ finish: () => Promise.reject(new Error('push exploded')) });
+  const t = runner.store.task('t_1');
+  await until(() => t.status === 'failed');
+  assert.strictEqual(t.error, 'push exploded');
+});
+
+test('agent.start throwing marks the task failed with the reason', async () => {
+  seedTask();
+  await startWithAgentOverride({ start: () => { throw new Error('boom'); } });
+  const t = runner.store.task('t_1');
+  assert.strictEqual(t.status, 'failed');
+  assert.strictEqual(t.error, 'Could not resume after a restart: boom');
 });

@@ -7,11 +7,12 @@
 //   {write: {file, text}}       write a file relative to the working directory
 //   {ask: {question, options}}  call ask_user on the taskpilot MCP server from --mcp-config
 //                               and wait for the answer ("{{answer}}" in later entries is replaced by it)
+//   {git: [args]}               run git in the working directory (e.g. an agent switching branches)
 //   {exit: code}                exit
 const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 
 const argv = process.argv.slice(2);
 let answer = '';
@@ -56,6 +57,7 @@ async function main() {
     else if (step.sleep) await new Promise((r) => setTimeout(r, step.sleep));
     else if (step.write) fs.writeFileSync(path.resolve(step.write.file), fill(step.write.text));
     else if (step.ask) answer = JSON.stringify(await askUser(step.ask)).slice(1, -1);
+    else if (step.git) execFileSync('git', step.git, { stdio: 'ignore', windowsHide: true });
     else if ('exit' in step) process.exit(step.exit);
   }
 }

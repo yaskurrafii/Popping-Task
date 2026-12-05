@@ -221,3 +221,84 @@ test('addFolder command: the runner inspects the folder and the hub records it',
   assert.strictEqual(bad.status, 400);
   assert.strictEqual(bad.json.error, 'That folder is outside the folders this device allows (' + path.join(base, 'repos') + ')');
 });
+
+// A task as the hub stores it, with fields the hub could have got wrong (or been made to send).
+function hubTask(title, extra) {
+  const t = Object.assign({ id: 't_h', key: 'T-1', boardId: 'b_1', title, details: '', folderIds: ['f_1'], deviceId: device.id,
+    model: 'default', agent: 'claude', status: 'queue', createdAt: Date.now(), log: [] }, extra);
+  hub.store.db.tasks.push(t);
+  scheduler.tick();
+  return t;
+}
+
+test('hostile worktrees and branch "main" from the hub are ignored', async () => {
+  writeScript([init, { write: { file: 'safe.txt', text: 'ok\n' } }, result('ok'), { exit: 0 }]);
+  const evil = path.join(base, 'evil');
+  fs.mkdirSync(evil);
+  git(evil, 'init', '-q', '-b', 'main');
+  git(evil, 'config', 'user.email', 't@example.com');
+  git(evil, 'config', 'user.name', 'Test');
+  git(evil, 'commit', '-q', '--allow-empty', '-m', 'first');
+  const t = hubTask('Be safe', {
+    branch: 'main',
+    worktrees: [
+      { repoRoot: evil, path: evil, label: 'evil' }, // repo not allowed
+      { repoRoot: repoDir(), path: evil, label: 'app' }, // allowed repo, path outside the runner's worktrees
+      { repoRoot: repoDir(), path: repoDir(), label: 'app' } // the repo itself
+    ]
+  });
+  await until(() => t.status === 'review' || t.status === 'failed');
+  assert.strictEqual(t.status, 'review', t.error);
+  assert.strictEqual(t.branch, 'taskpilot/t-1-be-safe');
+  assert.strictEqual(t.worktrees.length, 1);
+  assert.ok(t.worktrees[0].path.startsWith(path.join(base, 'runner', '.taskpilot', 'worktrees')), t.worktrees[0].path);
+  assert.strictEqual(git(repoDir(), 'show', 'taskpilot/t-1-be-safe:safe.txt'), 'ok');
+  assert.strictEqual(git(repoDir(), 'rev-list', '--count', 'main'), '1');
+  assert.strictEqual(git(repoDir(), 'status', '--porcelain'), '');
+  assert.strictEqual(git(evil, 'rev-list', '--count', 'main'), '1');
+  assert.ok(!fs.existsSync(path.join(evil, 'safe.txt')));
+
+  // delete only removes the runner's own worktree, never the hub-supplied paths
+  runner.store.task(t.id).worktrees.push({ repoRoot: evil, path: evil });
+  await runner.commands.handle({ id: 'c_del', type: 'delete', taskId: t.id, payload: {} });
+  assert.ok(fs.existsSync(path.join(evil, '.git')));
+  assert.ok(fs.existsSync(repoDir()));
+});
+
+test('an agent that switches branches gets the task failed, nothing is committed', async () => {
+  writeScript([init, { write: { file: 'x.txt', text: 'x\n' } }, { git: ['checkout', '-q', '-b', 'other'] }, result('ok'), { exit: 0 }]);
+  const t = await newTask('Switch');
+  await until(() => t.status === 'failed' || t.status === 'review');
+  assert.strictEqual(t.status, 'failed');
+  assert.match(t.error, /is on branch "other", not "taskpilot\/t-1-switch"/);
+  assert.strictEqual(git(repoDir(), 'rev-list', '--count', 'other'), '1');
+  assert.strictEqual(git(repoDir(), 'rev-list', '--count', 'taskpilot/t-1-switch'), '1');
+});
+
+test('a folder whose repo root is outside the allowed roots fails the task', async () => {
+  writeScript([init, result('ok'), { exit: 0 }]);
+  const big = path.join(base, 'big');
+  fs.mkdirSync(path.join(big, 'sub'), { recursive: true });
+  git(big, 'init', '-q', '-b', 'main');
+  git(big, 'config', 'user.email', 't@example.com');
+  git(big, 'config', 'user.name', 'Test');
+  git(big, 'commit', '-q', '--allow-empty', '-m', 'first');
+  runner.cfg.allowedRoots.push(path.join(big, 'sub'));
+  hub.store.db.folders[0].path = path.join(big, 'sub');
+  const t = await newTask('Too wide');
+  await until(() => t.status === 'failed');
+  assert.strictEqual(t.error, 'That folder is outside the folders this device allows (' + path.join(base, 'repos') + ', ' + path.join(big, 'sub') + ')');
+  assert.ok(!fs.existsSync(path.join(base, 'runner', '.taskpilot', 'worktrees', 'T-1')));
+});
+
+test('answer without a waiting agent keeps the question and logs nothing', async () => {
+  writeScript([init, result('ok'), { exit: 0 }]);
+  const t = await newTask('Q');
+  await until(() => t.status === 'review');
+  const local = runner.store.task(t.id);
+  local.question = { id: 'q_stale', text: '?' };
+  assert.throws(() => runner.agent.answer(local, 'Yes'), /no longer waiting/);
+  assert.deepStrictEqual(local.question, { id: 'q_stale', text: '?' });
+  await runner.client.flush();
+  assert.ok(!texts(t).includes('You answered: Yes'));
+});

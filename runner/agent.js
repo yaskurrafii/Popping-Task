@@ -18,6 +18,8 @@ const NUDGE_MESSAGE =
   'You have not reported any progress for a while. If a command is hanging, stop waiting on it and try another way. ' +
   'Say in one sentence what you were doing, then continue the task.';
 const KILL_WAIT_MS = 10000;
+// Where the single-process Taskpilot kept worktrees; tasks migrated from it still use them.
+const LEGACY_WORKTREES = path.join(__dirname, '..', '.taskpilot', 'worktrees');
 
 function slugify(s) {
   return String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'task';
@@ -44,7 +46,7 @@ function firstPara(s) {
 }
 
 // cfg: runner config; store: localstore; tpDir: worktrees and MCP configs; workspace: cloned repos.
-function create({ cfg, store, tpDir, workspace }) {
+function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTREES }) {
   const TP_DIR = tpDir;
   const runs = new Map(); // taskId -> run
   const questions = new Map(); // questionId -> { taskId, answered, answer, waiters }
@@ -66,7 +68,6 @@ function create({ cfg, store, tpDir, workspace }) {
   async function prepare(t) {
     const folders = (t.folderIds || []).map((id) => store.folder(id)).filter(Boolean);
     if (!folders.length) throw new Error('This task has no folders. Connect a folder to the board first.');
-    t.branch = t.branch || 'taskpilot/' + t.key.toLowerCase() + '-' + slugify(t.title);
 
     const repos = new Map();
     for (const f of folders) {
@@ -74,14 +75,19 @@ function create({ cfg, store, tpDir, workspace }) {
       const info = await git.inspect(f.path);
       if (!info.exists) throw new Error('Folder "' + f.name + '" was not found at ' + f.path);
       if (!info.isRepo) throw new Error('Folder "' + f.name + '" is not a git repo');
+      // The worktree is a checkout of the whole repo, so the repo itself must be allowed too.
+      folderRules.assertAllowed(cfg, workspace, info.root);
       if (!info.hasCommits) throw new Error('The repo for "' + f.name + '" has no commits yet. Make a first commit, then retry.');
       if (!repos.has(info.root)) repos.set(info.root, { info, folders: [] });
       repos.get(info.root).folders.push(f);
     }
 
-    t.worktrees = t.worktrees || [];
+    // Branch and worktrees may come from the hub: keep them only when they are ours.
+    const defaults = Array.from(repos.values()).map((r) => r.info.defaultBranch);
+    if (!validBranch(t.branch, defaults)) t.branch = 'taskpilot/' + t.key.toLowerCase() + '-' + slugify(t.title);
+    t.worktrees = (t.worktrees || []).filter((w) => ownWorktreePath(w.path) && w.repoRoot && Array.from(repos.keys()).some((root) => samePath(real(w.repoRoot), root)));
     for (const [repoRoot, r] of repos) {
-      let wt = t.worktrees.find((w) => w.repoRoot === repoRoot);
+      let wt = t.worktrees.find((w) => samePath(real(w.repoRoot), repoRoot));
       if (!wt) {
         wt = {
           repoRoot,
@@ -92,13 +98,45 @@ function create({ cfg, store, tpDir, workspace }) {
         };
         t.worktrees.push(wt);
       }
+      Object.assign(wt, { repoRoot, slug: r.info.slug, base: r.info.defaultBranch, label: r.info.slug || path.basename(repoRoot) });
       wt.folders = r.folders.map((f) => ({ id: f.id, name: f.name, rel: path.relative(repoRoot, f.path) }));
       if (!fs.existsSync(wt.path)) {
         await git.addWorktree(repoRoot, wt.path, t.branch);
         store.log(t, 'Start', 'Created a working copy of ' + wt.label, { mono: t.branch });
       }
+      await checkWorktree(wt, t.branch);
     }
     store.save();
+  }
+
+  function real(p) {
+    try { return fs.realpathSync.native(path.resolve(p)); } catch (e) { return path.resolve(p); }
+  }
+  function samePath(a, b) { return folderRules.isUnder(a, b) && folderRules.isUnder(b, a); }
+
+  // Worktrees live in this runner's .taskpilot/worktrees, or in the old single-process install's.
+  function ownWorktreePath(p) {
+    if (typeof p !== 'string' || !p) return false;
+    return [path.join(TP_DIR, 'worktrees'), legacyWorktrees].some((dir) => {
+      const inside = (x) => folderRules.isUnder(x, dir) || folderRules.isUnder(x, real(dir));
+      return inside(path.resolve(p)) && inside(real(p)) && !samePath(path.resolve(p), dir);
+    });
+  }
+
+  function validBranch(b, defaultBranches) {
+    return typeof b === 'string' && /^taskpilot\/[a-z0-9._/-]+$/.test(b) && !b.includes('..') &&
+      !defaultBranches.includes(b);
+  }
+
+  // The folder must be a worktree of its own (not a folder inside another repo) on the task branch.
+  async function checkWorktree(wt, branch) {
+    let top = '', head = '';
+    try {
+      top = await git.git(['rev-parse', '--show-toplevel'], wt.path);
+      head = await git.git(['rev-parse', '--abbrev-ref', 'HEAD'], wt.path);
+    } catch (e) { /* reported below */ }
+    if (!top || !samePath(real(top), real(wt.path))) throw new Error('The working copy at ' + wt.path + ' is not a git worktree. Delete the task and create it again.');
+    if (head !== branch) throw new Error('The working copy of ' + wt.label + ' is on branch "' + head + '", not "' + branch + '". Nothing was committed.');
   }
 
   function folderDirs(t) {
@@ -394,6 +432,10 @@ function create({ cfg, store, tpDir, workspace }) {
   }
 
   async function finish(t) {
+    // Never commit anywhere but the task branch (the agent may have switched branches).
+    for (const wt of t.worktrees || []) {
+      try { await checkWorktree(wt, t.branch); } catch (e) { return fail(t, e.message); }
+    }
     store.log(t, 'Think', 'Agent finished. Committing and pushing the changes…');
     const message = t.key + ': ' + t.title + '\n\nDone by Claude Code via Taskpilot.';
     const body = t.title + '\n\nCreated by Taskpilot (Claude Code), task ' + t.key + '.\n\n' + (t.summary || '');
@@ -466,6 +508,8 @@ function create({ cfg, store, tpDir, workspace }) {
 
   async function cleanup(t) {
     for (const wt of t.worktrees || []) {
+      // Only ever remove our own worktrees of allowed repos (records may predate prepare's checks).
+      if (!ownWorktreePath(wt.path) || !wt.repoRoot || !folderRules.allowed(cfg, workspace, wt.repoRoot)) continue;
       try { await git.removeWorktree(wt.repoRoot, wt.path); } catch (e) { console.error('[runner] could not remove worktree', wt.path, e.message); }
     }
     // Drop the task's now-empty worktree folder and its MCP config.
@@ -568,10 +612,10 @@ function create({ cfg, store, tpDir, workspace }) {
     const open = t.question;
     if (!open) throw new Error('There is no open question on this task');
     const q = questions.get(open.id);
+    if (!q) throw new Error('The agent is no longer waiting for this answer. Retry the task.');
     t.question = null;
     store.save(); // the hub keeps showing the question until it gets question:null
     store.log(t, 'You', 'You answered: ' + text);
-    if (!q) throw new Error('The agent is no longer waiting for this answer. Retry the task.');
     q.answered = true;
     q.answer = text;
     q.waiters.splice(0).forEach((w) => w({ answered: true, answer: text }));

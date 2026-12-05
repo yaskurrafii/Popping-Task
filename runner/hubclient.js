@@ -61,7 +61,7 @@ function create({ cfg, outbox, onCommand, onRemoved, pollWait = 25, backoff = [1
     error(REMOVED_MESSAGE);
     if (abort) abort.abort();
     wakeAll();
-    onRemoved();
+    Promise.resolve().then(onRemoved).catch((e) => error('[runner] ' + (e && e.message || e)));
   }
 
   // Run `step` until stopped; failures wait 1s, 2s, 5s, 10s, then stay at 10s.

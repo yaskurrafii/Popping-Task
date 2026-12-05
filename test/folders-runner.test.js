@@ -87,3 +87,11 @@ test('a repo under the runner workspace is accepted', async () => {
   const f = await folders.add(cfg, repo, { workspace });
   assert.strictEqual(f.name, 'cloned');
 });
+
+test('a folder inside the root whose repo root is outside is rejected', async () => {
+  const sub = path.join(outside, 'sub');
+  fs.mkdirSync(sub);
+  const narrow = { allowedRoots: [sub] };
+  await assert.rejects(folders.add(narrow, sub, { workspace }),
+    { message: 'That folder is outside the folders this device allows (' + sub + ')' });
+});

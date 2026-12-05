@@ -63,6 +63,8 @@ async function add(cfg, input, { workspace }) {
   dir = real(dir);
   const info = await git.inspect(dir);
   if (!info.isRepo) throw new Error('"' + dir + '" is not a git repo. Each folder needs its own repo (run git init, or use the repo folder).');
+  // Agents get a checkout of the whole repo, so its root must be allowed too.
+  assertAllowed(cfg, workspace, info.root);
   return { name: path.basename(dir), path: dir, repoRoot: info.root, remote: info.remote, slug: info.slug, defaultBranch: info.defaultBranch };
 }
 

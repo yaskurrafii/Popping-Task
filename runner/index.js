@@ -57,15 +57,18 @@ async function startRunner({ cfg, dir = DIR, onRemoved, ...clientOpts }) {
     onCommand: (cmd) => commands.handle(cmd),
     // Removed on the hub: stop the agents but keep their worktrees (hubclient prints the message).
     onRemoved: async () => {
-      await agent.shutdown();
-      await asks.close();
-      if (onRemoved) onRemoved();
+      try {
+        await agent.shutdown();
+        await asks.close();
+      } finally {
+        if (onRemoved) onRemoved();
+      }
     }
   }, clientOpts));
   client.start();
 
   return {
-    store, agent, commands, client,
+    cfg, store, agent, commands, client,
     async stop() {
       await client.stop();
       await agent.shutdown();

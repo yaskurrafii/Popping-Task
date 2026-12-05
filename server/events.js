@@ -1,7 +1,7 @@
 'use strict';
 // Applies runner events to hub state.
 const store = require('./store');
-const { RUNNER_TASK_FIELDS } = require('../shared/protocol');
+const { RUNNER_TASK_FIELDS, STATUSES } = require('../shared/protocol');
 
 function ownedTask(device, ev) {
   const t = store.task(ev.taskId);
@@ -16,6 +16,10 @@ function applyEvent(device, ev) {
       if (!t) return;
       const patch = {};
       for (const k of RUNNER_TASK_FIELDS) if (ev.patch && Object.prototype.hasOwnProperty.call(ev.patch, k)) patch[k] = ev.patch[k];
+      if ('status' in patch) {
+        if (!STATUSES.includes(patch.status)) delete patch.status;
+        else delete t.dispatchedAt;
+      }
       Object.assign(t, patch);
       store.save();
       return;

@@ -9,11 +9,11 @@ if (require.main === module) loadEnv(path.join(ROOT, '.env'));
 
 const store = require('./store');
 const git = require('./git');
-const runner = require('./runner');
 
 const { createAuth } = require('./auth');
 const devices = require('./devices');
 const { applyEvent } = require('./events');
+const scheduler = require('./scheduler');
 
 const WEB = path.join(ROOT, 'web');
 const WORKSPACE = path.join(ROOT, 'workspace');
@@ -68,21 +68,26 @@ function str(v, max) {
 
 function publicState() {
   const db = store.db;
+  const now = Date.now();
   return {
-    now: Date.now(),
-    folders: db.folders,
+    now,
+    folders: db.folders.map((f) => {
+      const d = f.deviceId && devices.get(f.deviceId);
+      return d && d.removed ? Object.assign({}, f, { deviceRemoved: true }) : f;
+    }),
     boards: db.boards,
+    devices: devices.publicList(),
     tasks: db.tasks.map((t) => Object.assign({}, t, {
+      waiting: scheduler.waitingNote(t, now),
       worktrees: (t.worktrees || []).map((w) => ({
         label: w.label, slug: w.slug, base: w.base, pushed: !!w.pushed, committed: !!w.committed,
         prNumber: w.prNumber || null, prUrl: w.prUrl || null, compareUrl: w.compareUrl || null,
         merged: !!w.merged, error: w.error || null
       }))
     })),
-    running: runner.runningIds(),
+    running: db.tasks.filter((t) => t.status === 'doing' || t.status === 'paused').map((t) => t.id),
     config: {
-      hasGithubToken: !!(process.env.GITHUB_TOKEN || '').trim(),
-      maxConcurrent: runner.maxConcurrent(),
+      hasGithubToken: false,
       stuckAfterSec: parseInt(process.env.STUCK_AFTER_SEC || '180', 10) || 180
     }
   };
@@ -231,11 +236,11 @@ route('PATCH', /^\/api\/boards\/([\w-]+)$/, async (req, res, m) => {
   return { board: b };
 });
 
-route('DELETE', /^\/api\/boards\/([\w-]+)$/, async (req, res, m) => {
+route('DELETE', /^\/api\/boards\/([\w-]+)$/, (req, res, m) => {
   const b = store.board(m[1]);
   if (!b) throw new HttpError(404, 'Board not found');
   if (store.db.tasks.some((t) => t.boardId === b.id && t.status === 'doing')) throw bad('An agent is still working on this board');
-  for (const t of store.db.tasks.filter((x) => x.boardId === b.id)) await runner.remove(t);
+  for (const t of store.db.tasks.filter((x) => x.boardId === b.id)) removeTask(t);
   store.db.boards.splice(store.db.boards.indexOf(b), 1);
   store.save();
   return { ok: true };
@@ -250,6 +255,12 @@ route('POST', /^\/api\/tasks$/, async (req) => {
   let folderIds = validFolderIds(body.folderIds).filter((id) => b.folderIds.includes(id));
   if (!folderIds.length) folderIds = b.folderIds.slice();
   if (!folderIds.length) throw bad('Connect a folder to this board first');
+  const folderDevices = folderIds.map((id) => store.folder(id).deviceId || null);
+  for (const did of folderDevices) {
+    const d = did && devices.get(did);
+    if (d && d.removed) throw bad("This folder's device was removed");
+  }
+  if (new Set(folderDevices).size > 1) throw bad('Pick folders from one device');
   const model = ['default', 'opus', 'sonnet', 'haiku'].includes(body.model) ? body.model : 'default';
   const firstLine = title.split('\n')[0].slice(0, 140);
   const t = {
@@ -259,6 +270,7 @@ route('POST', /^\/api\/tasks$/, async (req) => {
     title: firstLine,
     details: title.length > firstLine.length ? title : '',
     folderIds,
+    deviceId: folderDevices[0],
     model,
     agent: 'claude',
     status: 'queue',
@@ -267,66 +279,66 @@ route('POST', /^\/api\/tasks$/, async (req) => {
   };
   store.db.tasks.push(t);
   store.log(t, 'Start', 'Task created and queued for Claude Code');
-  setImmediate(runner.tick);
+  setImmediate(() => scheduler.tick());
   return { task: { id: t.id, key: t.key } };
 });
 
-const ACTIONS = {
-  start: (t) => runner.startNow(t),
-  retry: (t) => runner.retry(t),
-  nudge: (t) => runner.nudge(t),
-  requeue: (t) => runner.requeue(t),
-  approve: (t) => runner.approve(t),
-  answer: (t, body) => {
+// Actions the hub forwards to the task's device runner as a command of the same name.
+const FORWARD = {
+  retry: () => ({}),
+  nudge: () => ({}),
+  requeue: () => ({}),
+  approve: () => ({}),
+  resume: () => ({}),
+  answer: (body) => {
     const text = str(body.text, 2000);
     if (!text) throw bad('Write an answer first');
-    runner.answer(t, text);
+    return { text };
   },
-  changes: (t, body) => {
+  changes: (body) => {
     const text = str(body.text, 4000);
     if (!text) throw bad('Describe the changes first');
-    return runner.requestChanges(t, text);
+    return { text };
   }
 };
 
+function taskDevice(t) {
+  const d = t.deviceId && devices.get(t.deviceId);
+  if (!d) throw bad('Needs a device');
+  if (d.removed) throw bad('Device removed');
+  if (!devices.isOnline(d)) throw new HttpError(409, d.name + ' is offline');
+  return d;
+}
+
 route('POST', /^\/api\/tasks\/([\w-]+)\/(\w+)$/, async (req, res, m) => {
   const t = getTask(m[1]);
-  const action = ACTIONS[m[2]];
-  if (!action) throw new HttpError(404, 'Unknown action');
+  const name = m[2];
+  if (name !== 'start' && !FORWARD[name]) throw new HttpError(404, 'Unknown action');
   const body = await readBody(req);
-  try {
-    await action(t, body);
-  } catch (e) {
-    if (e instanceof HttpError) throw e;
-    throw bad(e.message);
+  const payload = name === 'start' ? null : FORWARD[name](body);
+  const d = taskDevice(t);
+  if (name === 'start') {
+    t.hold = false;
+    delete t.dispatchedAt;
+    store.save();
+    scheduler.tick();
+  } else {
+    devices.enqueue(d.id, { type: name, taskId: t.id, payload });
   }
+  return { ok: true };
+});
+
+function removeTask(t) {
+  const i = store.db.tasks.indexOf(t);
+  if (i >= 0) store.db.tasks.splice(i, 1);
+  const d = t.deviceId && devices.get(t.deviceId);
+  if (d && !d.removed) devices.enqueue(d.id, { type: 'delete', taskId: t.id, payload: {} });
   store.save();
+}
+
+route('DELETE', /^\/api\/tasks\/([\w-]+)$/, (req, res, m) => {
+  removeTask(getTask(m[1]));
   return { ok: true };
-});
-
-route('DELETE', /^\/api\/tasks\/([\w-]+)$/, async (req, res, m) => {
-  await runner.remove(getTask(m[1]));
-  return { ok: true };
-});
-
-// Internal endpoints used by the ask_user MCP tool.
-route('POST', /^\/internal\/ask$/, async (req) => {
-  const body = await readBody(req);
-  if (!runner.checkSecret(body.secret)) throw new HttpError(403, 'Forbidden');
-  const question = str(body.question, 1000);
-  if (!question) throw bad('Empty question');
-  const options = Array.isArray(body.options) ? body.options.map((o) => str(o, 200)).filter(Boolean).slice(0, 6) : [];
-  try {
-    return { id: runner.ask(body.task, { question, why: str(body.why, 600), options }) };
-  } catch (e) {
-    throw bad(e.message);
-  }
-});
-
-route('POST', /^\/internal\/answer$/, async (req) => {
-  const body = await readBody(req);
-  if (!runner.checkSecret(body.secret)) throw new HttpError(403, 'Forbidden');
-  return runner.waitAnswer(str(body.id, 60), 25000);
 });
 
 route('POST', /^\/api\/devices\/pair-code$/, () => devices.createPairCode());
@@ -341,7 +353,9 @@ route('DELETE', /^\/api\/devices\/([\w-]+)$/, (req, res, m) => {
 // Runner endpoints authenticate with a device token, not the session cookie.
 route('POST', /^\/runner\/pair$/, async (req) => {
   const body = await readBody(req);
-  return devices.pair(body.code, body.name);
+  const out = devices.pair(body.code, body.name);
+  scheduler.migrateOnPair(devices.get(out.deviceId));
+  return out;
 });
 
 route('GET', /^\/runner\/ping$/, (req) => {
@@ -364,12 +378,12 @@ route('POST', /^\/runner\/events$/,async (req) => {
   let changed = false;
   for (const ev of Array.isArray(body.events) ? body.events : []) {
     if (!ev || !Number.isInteger(ev.seq) || ev.seq <= (device.lastSeq || 0)) continue;
-    applyEvent(device, ev);
+    try { applyEvent(device, ev); } catch (e) { console.error('[events] failed to apply ' + ev.type + ':', e.message); }
     device.lastSeq = ev.seq;
     changed = true;
   }
   devices.ack(device.id, body.ack);
-  if (changed) store.save();
+  if (changed) { store.save(); scheduler.tick(); }
   return { ackSeq: device.lastSeq || 0 };
 });
 
@@ -438,8 +452,6 @@ async function createHub(opts) {
     server.listen(port, host, resolve);
   });
   const actualPort = server.address().port;
-  runner.setPort(actualPort);
-  runner.recover();
   store.save();
 
   const urlHost = host === '0.0.0.0' || host === '::' ? 'localhost' : host;
@@ -469,9 +481,8 @@ if (require.main === module) {
   createHub({ port: PORT, host: HOST }).then(() => {
     console.log('Taskpilot is running at http://localhost:' + PORT);
     if (!process.env.GITHUB_TOKEN) console.log('No GITHUB_TOKEN set: branches are pushed, pull requests are opened from a link.');
-    setInterval(runner.tick, 2000);
+    setInterval(() => scheduler.tick(), 2000);
     const exit = () => {
-      runner.shutdown();
       try { store.flush(); } catch (e) { /* ignore */ }
       process.exit(0);
     };

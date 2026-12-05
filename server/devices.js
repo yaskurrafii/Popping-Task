@@ -94,7 +94,7 @@ function isOnline(device, at) {
 function publicList() {
   return list().filter((d) => !d.removed).map((d) => ({
     id: d.id, name: d.name, online: isOnline(d), lastSeenAt: d.lastSeenAt,
-    running: 0, claudeOk: d.claudeOk, limit: d.limit
+    running: store.db.tasks.filter((t) => t.deviceId === d.id && (t.status === 'doing' || t.status === 'paused')).length, claudeOk: d.claudeOk, limit: d.limit
   }));
 }
 
@@ -103,7 +103,14 @@ function remove(id) {
   if (!d) throw httpError(404, 'Device not found');
   d.removed = true;
   d.tokenHash = '';
+  const w = waiters.get(id);
+  if (w) for (const p of Array.from(w)) finishPoll(id, p, []);
+  if (store.db.commands) delete store.db.commands[id];
   store.save();
+}
+
+function get(id) {
+  return list().find((x) => x.id === id) || null;
 }
 
 // ---------- command queue and long-poll ----------
@@ -141,7 +148,7 @@ function pollCommands(device, req, res, waitSec) {
   if (!waiters.has(device.id)) waiters.set(device.id, new Set());
   waiters.get(device.id).add(p);
   p.timer = setTimeout(() => finishPoll(device.id, p, []), secs * 1000);
-  req.on('close', () => {
+  res.on('close', () => {
     clearTimeout(p.timer);
     const w = waiters.get(device.id);
     if (w) { w.delete(p); if (!w.size) waiters.delete(device.id); }
@@ -161,4 +168,4 @@ function ack(deviceId, ids) {
   if (keep.length !== q.length) { store.db.commands[deviceId] = keep; store.save(); }
 }
 
-module.exports = { enqueue, pollCommands, releasePolls, ack, setNow, reset, createPairCode, pair, authRunner, isOnline, publicList, remove };
+module.exports = { enqueue, pollCommands, releasePolls, ack, setNow, reset, createPairCode, pair, authRunner, isOnline, publicList, remove, get };

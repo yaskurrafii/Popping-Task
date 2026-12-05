@@ -7,3 +7,8 @@ workspace/
 .taskpilot/
 # Secrets
 .env
+
+# Device runner: token config, outbox, cloned repos
+runner/config.json
+runner/data/
+runner/workspace/

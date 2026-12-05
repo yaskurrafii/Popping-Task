@@ -269,7 +269,9 @@ function createPauser({ store, agent, cfg = {}, outbox = null, clock = limits.re
         return store.log(t, 'Error', 'Claude is still at its usage limit', { mono: limit ? limit.note : '' });
       }
       if (limit) clearLimit();
-      return resumeLimited(t);
+      // Not awaited: resuming every limited task one by one can take minutes.
+      resumeLimited(t).catch((e) => console.error('[runner] resume failed:', e && e.message || e));
+      return;
     }
     return agent.start(t, { message: 'Continue the task from where you left off.' });
   }

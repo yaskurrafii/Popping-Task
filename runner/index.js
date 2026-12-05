@@ -1,6 +1,7 @@
 'use strict';
 // Taskpilot runner: connects out to the hub, receives commands, runs agents and reports events.
 // Usage: node runner/index.js [--pair]
+const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const readline = require('readline');
@@ -27,8 +28,10 @@ async function pairInteractively(cfg) {
     const hubUrl = (await ask(rl, 'Hub URL', cfg.hubUrl)).replace(/\/+$/, '');
     const code = await ask(rl, 'Pairing code (from the Devices page on the hub)');
     const name = await ask(rl, 'Device name', cfg.deviceName || os.hostname());
+    // A device paired before keeps its id (and so its folders and tasks on the hub).
     const res = await fetch(hubUrl + '/runner/pair', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, name })
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code, name, deviceId: cfg.deviceId || undefined })
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(body.error || 'The hub answered ' + res.status);
@@ -40,20 +43,68 @@ async function pairInteractively(cfg) {
   }
 }
 
+// Only one runner may use a data folder: two would run the same tasks twice and fight over the
+// outbox. data/runner.lock holds the owner's pid; a lock whose process is gone is taken over.
+function pidAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+}
+
+function lock(dataDir) {
+  const file = path.join(dataDir, 'runner.lock');
+  fs.mkdirSync(dataDir, { recursive: true });
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const fd = fs.openSync(file, 'wx');
+      fs.writeSync(fd, String(process.pid));
+      fs.closeSync(fd);
+      let held = true;
+      return () => {
+        if (!held) return;
+        held = false;
+        try { fs.unlinkSync(file); } catch (e) { /* already gone */ }
+      };
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      let pid = NaN;
+      try { pid = parseInt(fs.readFileSync(file, 'utf8'), 10); } catch (err) { /* removed meanwhile */ }
+      if (pid > 0 && pidAlive(pid)) throw new Error('Another Taskpilot runner is already running on this device (pid ' + pid + ').');
+      try { fs.unlinkSync(file); } catch (err) { /* removed meanwhile */ }
+    }
+  }
+  throw new Error('Could not take the runner lock at ' + file);
+}
+
 // Wire the runner together. `dir` holds data/ (tasks, outbox, handled ids), workspace/ (cloned
 // repos) and .taskpilot/ (worktrees, MCP configs). Extra options go to hubclient (tests).
-// clock and netCheck replace the timers and the network check (tests).
-async function startRunner({ cfg, dir = DIR, onRemoved, clock, netCheck, ...clientOpts }) {
+// clock and netCheck replace the timers and the network check, legacyWorktrees the old install's
+// worktree folder (tests).
+async function startRunner({ cfg, dir = DIR, onRemoved, clock, netCheck, legacyWorktrees, ...clientOpts }) {
   const dataDir = path.join(dir, 'data');
   const workspace = path.join(dir, 'workspace');
-  const outbox = outboxLib.create(path.join(dataDir, 'outbox.json'));
-  const store = localstore.create(dataDir, outbox);
-  const agent = agentLib.create({ cfg, store, tpDir: path.join(dir, '.taskpilot'), workspace, clock });
-  const pauser = recovery.createPauser({ store, agent, cfg, outbox, clock, netCheck });
-  agent.setPauser(pauser);
-  const asks = await askserver.start(agent);
-  agent.setAskServer(asks);
-  await recovery.recover({ store, agent, cfg, outbox, pauser, error: clientOpts.error });
+  const unlock = lock(dataDir);
+  let asks = null;
+  let pauser = null;
+  let store, agent;
+  try {
+    const outbox = outboxLib.create(path.join(dataDir, 'outbox.json'));
+    store = localstore.create(dataDir, outbox);
+    agent = agentLib.create(Object.assign({ cfg, store, tpDir: path.join(dir, '.taskpilot'), workspace, clock }, legacyWorktrees ? { legacyWorktrees } : {}));
+    pauser = recovery.createPauser({ store, agent, cfg, outbox, clock, netCheck });
+    agent.setPauser(pauser);
+    asks = await askserver.start(agent);
+    agent.setAskServer(asks);
+    await recovery.recover({ store, agent, cfg, outbox, pauser, error: clientOpts.error });
+    return wire({ cfg, dataDir, workspace, outbox, store, agent, pauser, asks, onRemoved, clientOpts, unlock });
+  } catch (e) {
+    if (pauser) pauser.stop();
+    if (agent) await agent.shutdown().catch(() => {});
+    if (asks) await asks.close().catch(() => {});
+    unlock();
+    throw e;
+  }
+}
+
+function wire({ cfg, dataDir, workspace, outbox, store, agent, pauser, asks, onRemoved, clientOpts, unlock }) {
   const commands = commandsLib.create({ cfg, store, agent, outbox, dataDir, workspace, pauser });
   const client = hubclient.create(Object.assign({
     cfg,
@@ -66,6 +117,7 @@ async function startRunner({ cfg, dir = DIR, onRemoved, clock, netCheck, ...clie
         await agent.shutdown();
         await asks.close();
       } finally {
+        unlock();
         if (onRemoved) onRemoved();
       }
     }
@@ -75,16 +127,22 @@ async function startRunner({ cfg, dir = DIR, onRemoved, clock, netCheck, ...clie
   return {
     cfg, store, agent, commands, client,
     async stop() {
-      pauser.stop();
-      await client.stop();
-      await agent.shutdown();
-      await asks.close();
+      try {
+        pauser.stop();
+        await client.stop();
+        await agent.shutdown();
+        await asks.close();
+      } finally {
+        unlock();
+      }
     }
   };
 }
 
 async function main() {
-  const cfg = config.load(DIR);
+  // A first config is seeded from the settings the single-process Taskpilot kept in .env.
+  const cfg = config.load(DIR, { envFile: path.join(DIR, '..', '.env') });
+  lock(path.join(DIR, 'data'))(); // refuse early (before pairing) when another runner is running
   if (!cfg.token || process.argv.includes('--pair')) await pairInteractively(cfg);
 
   const runner = await startRunner({ cfg, onRemoved: () => process.exit(1) });

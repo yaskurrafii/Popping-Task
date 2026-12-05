@@ -17,6 +17,8 @@ function create({ cfg, outbox, onCommand, onRemoved, pollWait = 25, backoff = [1
   const wakers = { send: null, poll: null }; // one per loop, so waking one never strands the other
   let loops = [];
   const acks = []; // command ids handled but not yet reported to the hub
+  const inflight = new Set(); // command ids being handled
+  const chains = new Map(); // taskId (or command id) -> promise of its last command
   let flushing = Promise.resolve();
 
   async function request(method, path, body, signal) {
@@ -35,7 +37,7 @@ function create({ cfg, outbox, onCommand, onRemoved, pollWait = 25, backoff = [1
       const events = outbox.pending().slice(0, BATCH);
       const ack = acks.slice();
       const signal = AbortSignal.any([stopping.signal, AbortSignal.timeout(SEND_TIMEOUT_MS)]);
-      await request('POST', '/runner/events', { events, ack }, signal);
+      await request('POST', '/runner/events', { epoch: outbox.epoch, events, ack }, signal);
       acks.splice(0, ack.length);
       if (events.length) outbox.ackUpTo(events[events.length - 1].seq);
     }
@@ -87,21 +89,39 @@ function create({ cfg, outbox, onCommand, onRemoved, pollWait = 25, backoff = [1
     await new Promise((resolve) => { wakers.send = resolve; if (outbox.size || acks.length) resolve(); });
   }
 
-  async function pollStep() {
-    abort = new AbortController();
-    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout((pollWait + 15) * 1000)]);
-    const { commands } = await request('GET', '/runner/commands?wait=' + pollWait, undefined, signal);
-    for (const cmd of commands || []) {
-      if (!running) return;
-      if (acks.includes(cmd.id)) continue; // still waiting to be acked
+  // Handle a command without holding up the poll loop: a slow one (a clone, a merge) must not delay
+  // commands for other tasks or stop the long-poll that keeps the device online. Commands for the
+  // same task still run in order. Each is acked once its handler has settled.
+  function dispatch(cmd) {
+    inflight.add(cmd.id);
+    const key = cmd.taskId ? 'task:' + cmd.taskId : 'cmd:' + cmd.id;
+    const run = (chains.get(key) || Promise.resolve()).then(async () => {
+      if (!running) { inflight.delete(cmd.id); return; } // not acked: the hub sends it again next time
       try {
         await onCommand(cmd);
       } catch (e) {
         outbox.push({ type: EVENTS[1], taskId: cmd.taskId, entry: { kind: 'Error', text: 'Could not handle "' + cmd.type + '": ' + (e && e.message || e) } });
       }
+      inflight.delete(cmd.id);
       acks.push(cmd.id);
+      if (wakers.send) wakers.send();
+    });
+    chains.set(key, run);
+    run.then(() => { if (chains.get(key) === run) chains.delete(key); });
+  }
+
+  async function pollStep() {
+    abort = new AbortController();
+    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout((pollWait + 15) * 1000)]);
+    // The hub leaves out commands we already have, so the long-poll waits instead of repeating them.
+    const skip = Array.from(inflight).concat(acks);
+    const query = '/runner/commands?wait=' + pollWait + (skip.length ? '&skip=' + encodeURIComponent(skip.join(',')) : '');
+    const { commands } = await request('GET', query, undefined, signal);
+    for (const cmd of commands || []) {
+      if (!running) return;
+      if (!cmd || !cmd.id || inflight.has(cmd.id) || acks.includes(cmd.id)) continue;
+      dispatch(cmd);
     }
-    if (acks.length) await flush();
   }
 
   return {
@@ -119,6 +139,7 @@ function create({ cfg, outbox, onCommand, onRemoved, pollWait = 25, backoff = [1
       wakeAll();
       await Promise.all(loops);
       loops = [];
+      await Promise.all(Array.from(chains.values())); // handlers already running finish first
     },
     flush
   };

@@ -93,7 +93,10 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
 
   // ---------- workspace ----------
 
-  async function prepare(t) {
+  // Checks the task's folders, branch and worktree records, and creates missing worktrees.
+  // With create: false (approving a task adopted from the hub) nothing is created: records whose
+  // working copy is gone are kept for their PR state only.
+  async function prepare(t, { create = true } = {}) {
     if (!validKey(t.key)) throw new Error(badKeyMessage(t.key));
     const folders = (t.folderIds || []).map((id) => store.folder(id)).filter(Boolean);
     if (!folders.length) throw new Error('This task has no folders. Connect a folder to the board first.');
@@ -121,6 +124,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
       .map((w) => pick(w, ['repoRoot', 'path', 'prNumber', 'prUrl', 'merged', 'committed', 'pushed', 'compareUrl', 'error']));
     for (const [repoRoot, r] of repos) {
       let wt = t.worktrees.find((w) => samePath(real(w.repoRoot), repoRoot));
+      if (!wt && !create) continue;
       if (!wt) {
         wt = { path: path.join(TP_DIR, 'worktrees', t.key, slugify(path.basename(repoRoot))) };
         if (!ownWorktreePath(wt.path, t.key)) throw new Error('Could not place the working copy for ' + t.key);
@@ -129,11 +133,13 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
       Object.assign(wt, { repoRoot, slug: r.info.slug, base: r.info.defaultBranch, label: r.info.slug || path.basename(repoRoot) });
       wt.folders = r.folders.map((f) => ({ id: f.id, name: f.name, rel: path.relative(repoRoot, f.path) }));
       if (!fs.existsSync(wt.path)) {
+        if (!create) continue;
         await git.addWorktree(repoRoot, wt.path, t.branch);
         store.log(t, 'Start', 'Created a working copy of ' + wt.label, { mono: t.branch });
       }
       await checkWorktree(wt, t.branch);
     }
+    delete t.adopted; // its records have now been checked
     store.save();
   }
 
@@ -640,8 +646,10 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
       try { await git.removeWorktree(wt.repoRoot, wt.path); } catch (e) { console.error('[runner] could not remove worktree', wt.path, e.message); }
     }
     if (!validKey(t.key)) return;
-    // Drop the task's now-empty worktree folder and its MCP config.
-    try { fs.rmdirSync(path.join(TP_DIR, 'worktrees', t.key)); } catch (e) { /* not empty or missing */ }
+    // Drop the task's now-empty worktree folders and its MCP config.
+    for (const keyDir of [path.join(TP_DIR, 'worktrees', t.key), path.join(legacyWorktrees, t.key)]) {
+      try { fs.rmdirSync(keyDir); } catch (e) { /* not empty or missing */ }
+    }
     try { fs.unlinkSync(path.join(TP_DIR, 'mcp', t.key + '.json')); } catch (e) { /* missing */ }
   }
 
@@ -672,9 +680,17 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
 
   async function approve(t) {
     if (t.status !== 'review') throw new Error('Only tasks in review can be approved');
+    // A task adopted from the hub's snapshot: check its folders, branch and worktree paths first
+    // (slug and base are re-read from the repos), exactly as a run would.
+    if (t.adopted) await prepare(t, { create: false });
     const errors = [];
     let merged = 0;
     for (const wt of t.worktrees || []) {
+      if (wt.prNumber && !wt.merged && !github.token()) {
+        // Nothing here can merge it: say so, and keep the PR link on the card.
+        store.log(t, 'PR', 'Merge pull request #' + wt.prNumber + ' on GitHub', { mono: wt.prUrl || wt.slug || '' });
+        continue;
+      }
       if (wt.prNumber && !wt.merged && github.token()) {
         const n = wt.prNumber;
         const trust = await trustPR(t, wt);
@@ -701,7 +717,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
       throw new Error(errors.join('; '));
     }
     if (!merged) {
-      const open = (t.worktrees || []).some((w) => w.compareUrl);
+      const open = (t.worktrees || []).some((w) => w.compareUrl || (w.prNumber && !w.merged));
       store.log(t, 'Merged', open ? 'Marked as done. Merge the branch on GitHub if you have not yet' : 'Marked as done');
     }
     t.status = 'done';

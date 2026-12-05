@@ -8,6 +8,10 @@ const crypto = require('crypto');
 const { RUNNER_TASK_FIELDS } = require('../shared/protocol');
 
 const KEEP_DELETED = 500;
+const MODELS = ['default', 'opus', 'sonnet', 'haiku'];
+const SESSION_RE = /^[0-9a-f-]{8,64}$/i;
+const validSession = (s) => typeof s === 'string' && SESSION_RE.test(s);
+const ADOPT_STATUSES = ['queue', 'doing', 'paused', 'review', 'done', 'failed'];
 
 function readJson(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) {
@@ -83,18 +87,36 @@ function create(dir, outbox) {
   }
 
   // Create or refresh the local record from a `run` payload. Local branch, session and worktrees win.
+  // The hub's model must be one Claude Code knows; its session id must look like one.
   function upsert(p) {
     let t = task(p.id);
+    const hubSession = validSession(p.sessionId) ? p.sessionId : null;
+    const hubWorktrees = Array.isArray(p.worktrees) ? p.worktrees.filter((w) => w && typeof w === 'object') : [];
     if (!t) {
-      t = { id: p.id, branch: p.branch || null, sessionId: p.sessionId || null, worktrees: p.worktrees || [] };
+      t = { id: p.id, branch: typeof p.branch === 'string' ? p.branch : null, sessionId: hubSession, worktrees: hubWorktrees };
       db.tasks.push(t);
       snapshot(t); // the hub already has these values
     }
-    Object.assign(t, { key: p.key, title: p.title, details: p.details || '', model: p.model, folderIds: p.folderIds || [] });
-    if (!t.branch && p.branch) t.branch = p.branch;
-    if (!t.sessionId && p.sessionId) t.sessionId = p.sessionId;
-    if (!(t.worktrees && t.worktrees.length) && Array.isArray(p.worktrees)) t.worktrees = p.worktrees;
-    for (const f of p.folders || []) linkFolder(f);
+    Object.assign(t, {
+      key: p.key, title: String(p.title || ''), details: typeof p.details === 'string' ? p.details : '',
+      model: MODELS.includes(p.model) ? p.model : 'default',
+      folderIds: Array.isArray(p.folderIds) ? p.folderIds.filter((id) => typeof id === 'string') : []
+    });
+    if (!t.branch && typeof p.branch === 'string') t.branch = p.branch;
+    if (!t.sessionId && hubSession) t.sessionId = hubSession;
+    if (!(t.worktrees && t.worktrees.length) && hubWorktrees.length) t.worktrees = hubWorktrees;
+    for (const f of Array.isArray(p.folders) ? p.folders : []) if (f && typeof f === 'object') linkFolder(f);
+    return t;
+  }
+
+  // Take over a task this runner has no record of, from the hub's snapshot (with its status).
+  // t.adopted (local only) makes approve check the records with prepare before it merges anything.
+  function adopt(p) {
+    const t = upsert(p);
+    if (ADOPT_STATUSES.includes(p.status)) t.status = p.status;
+    t.adopted = true;
+    snapshot(t); // these are the hub's own values: nothing to report back
+    save();
     return t;
   }
 
@@ -134,7 +156,7 @@ function create(dir, outbox) {
     task,
     folder: (id) => db.folders.find((f) => f.id === id) || null,
     id: (prefix) => prefix + '_' + crypto.randomBytes(5).toString('hex'),
-    save, log, setQuestion, upsert, linkFolder, addFolderRecord, remove, markDeleted,
+    save, log, setQuestion, upsert, adopt, linkFolder, addFolderRecord, remove, markDeleted,
     isDeleted: (id) => db.deleted.includes(id)
   };
 }

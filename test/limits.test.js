@@ -58,9 +58,18 @@ test('resets 3:30pm (Asia/Jakarta)', () => {
 });
 
 test('epoch form', () => {
-  assert.strictEqual(limits.parseReset('Claude AI usage limit reached|1796457600', 0), 1796457600000);
-  assert.deepStrictEqual(limits.classify({ result: null, stderr: 'Claude AI usage limit reached|1796457600', code: 1 }),
+  const now = 1796457600000 - 3600e3;
+  assert.strictEqual(limits.parseReset('Claude AI usage limit reached|1796457600', now), 1796457600000);
+  assert.deepStrictEqual(limits.classify({ result: null, stderr: 'Claude AI usage limit reached|1796457600', code: 1 }, now),
     { kind: 'limit', until: 1796457600000 });
+});
+
+test('a reset more than 8 days away is treated as unknown', () => {
+  const now = 1796457600000;
+  assert.strictEqual(limits.parseReset('usage limit reached|' + (now / 1000 + 8 * 86400), now), now + 8 * 86400e3);
+  assert.strictEqual(limits.parseReset('usage limit reached|' + (now / 1000 + 8 * 86400 + 60), now), null);
+  assert.strictEqual(limits.parseReset('usage limit reached|1796457600', 0), null);
+  assert.deepStrictEqual(limits.classify({ stderr: 'Claude AI usage limit reached|4102444800' }, now), { kind: 'limit', until: null });
 });
 
 test('limit without a reset time → until null', () => {
@@ -101,6 +110,8 @@ test('resets Dec 9, 5pm (date form)', () => {
   assert.strictEqual(limits.parseReset('resets Dec 9 at 5:30pm', now, 'UTC'), Date.UTC(2026, 11, 9, 17, 30));
   assert.strictEqual(limits.parseReset('resets Dec 9', now, 'UTC'), Date.UTC(2026, 11, 9, 0, 0));
   // a date already past this year is next year's; the bracketed zone is used
-  assert.strictEqual(limits.parseReset('resets Jan 2, 9am (Asia/Jakarta)', now, 'UTC'), Date.UTC(2027, 0, 2, 2, 0));
+  assert.strictEqual(limits.parseReset('resets Jan 2, 9am (Asia/Jakarta)', Date.UTC(2026, 11, 30, 10, 0), 'UTC'), Date.UTC(2027, 0, 2, 2, 0));
+  // ...but a reset weeks away is not believed
+  assert.strictEqual(limits.parseReset('resets Jan 2, 9am (Asia/Jakarta)', now, 'UTC'), null);
   assert.strictEqual(limits.parseReset('resets December 9, 5pm', now, 'UTC'), Date.UTC(2026, 11, 9, 17, 0));
 });

@@ -27,6 +27,7 @@ const QUICK_DEATH_MS = 2 * 60e3;
 const QUICK_DEATHS = 5;
 const LIMIT_RETRY_MS = 15 * 60e3; // limit without a reset time
 const LIMIT_MARGIN_MS = 60e3; // wait this long past the reset time
+const MAX_RESET_MS = 8 * 24 * 3600e3; // a reset further away than this is not believed
 
 const backoff = (attempt) => NET_BACKOFF_MS[Math.min(attempt, NET_BACKOFF_MS.length - 1)];
 
@@ -81,8 +82,14 @@ function hour24(h, min, ampm) {
 // at 4 pm is tomorrow); a date without a year is its next occurrence, at midnight when no time is
 // given. The zone in brackets wins; otherwise `tz`, otherwise this device's zone.
 function parseReset(text, now, tz) {
-  text = String(text || '');
   now = now === undefined ? Date.now() : now;
+  const until = parseResetTime(String(text || ''), now, tz);
+  // Usage limits reset within a week. A time beyond that is a misread: treat it as unknown (the
+  // 15-minute retry) rather than pausing the device for months.
+  return until != null && until - now > MAX_RESET_MS ? null : until;
+}
+
+function parseResetTime(text, now, tz) {
   const epoch = /\|\s*(\d{10})\b/.exec(text);
   if (epoch) return Number(epoch[1]) * 1000;
   const zoneOf = (z) => (validZone(z && z.trim()) ? z.trim() : validZone(tz) ? tz : Intl.DateTimeFormat().resolvedOptions().timeZone);
@@ -133,5 +140,5 @@ function classify({ result, stderr, code } = {}, now) {
 
 module.exports = {
   classify, parseReset, backoff, realClock,
-  NET_BACKOFF_MS, GIVE_UP_MS, QUICK_DEATH_MS, QUICK_DEATHS, LIMIT_RETRY_MS, LIMIT_MARGIN_MS
+  NET_BACKOFF_MS, GIVE_UP_MS, QUICK_DEATH_MS, QUICK_DEATHS, LIMIT_RETRY_MS, LIMIT_MARGIN_MS, MAX_RESET_MS
 };

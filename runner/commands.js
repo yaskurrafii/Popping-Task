@@ -24,10 +24,19 @@ function create({ cfg, store, agent, outbox, dataDir, workspace, pauser = null }
     fs.renameSync(tmp, file);
   }
 
+  // The local record of the command's task. A task this runner has never run (one migrated from the
+  // single-process Taskpilot, or a lost local record) is adopted from the snapshot the hub sends
+  // with every task command. Its paths, branch and PR numbers are checked like a run's: by prepare
+  // before an agent starts or a PR is merged, by cleanup before a worktree is removed.
   function localTask(cmd) {
     const t = store.task(cmd.taskId);
-    if (!t) throw new Error('This device has no record of the task');
-    return t;
+    if (t) return t;
+    const p = cmd.payload && cmd.payload.task;
+    if (!cmd.taskId || store.isDeleted(cmd.taskId) || !p || typeof p !== 'object' || p.id !== cmd.taskId) {
+      throw new Error('This device has no record of the task');
+    }
+    if (!validKey(p.key)) throw new Error(badKeyMessage(p.key));
+    return store.adopt(p);
   }
 
   const handlers = {
@@ -78,7 +87,8 @@ function create({ cfg, store, agent, outbox, dataDir, workspace, pauser = null }
       return agent.start(t, { message: 'Continue the task from where you left off.' });
     },
     async delete(cmd) {
-      const t = store.task(cmd.taskId);
+      let t = null;
+      try { t = localTask(cmd); } catch (e) { /* nothing on this device to clean up */ }
       if (t) await agent.remove(t);
       else if (cmd.taskId) store.markDeleted(cmd.taskId);
     },

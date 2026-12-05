@@ -372,6 +372,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
     const r = run.result;
     if (r && r.subtype === 'success' && !r.is_error) {
       delete t.reconnect;
+      delete t.limitRetry;
       t.summary = r.result || '';
       t.costUsd = (t.costUsd || 0) + (r.total_cost_usd || 0);
       return finish(t);
@@ -389,6 +390,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
     t.hold = true;
     t.pause = null;
     delete t.reconnect;
+    delete t.limitRetry;
     store.log(t, 'You', 'You moved the task back to the queue');
   }
 
@@ -508,10 +510,15 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
     runs.set(t.id, run);
     t.finishing = true;
     store.save();
+    let interrupted = false;
     try {
       await finishWork(t, run);
+    } catch (e) {
+      // The runner is shutting down mid-push: keep t.finishing so recovery pushes again after the restart.
+      if (!e.shutdown) throw e;
+      interrupted = true;
     } finally {
-      delete t.finishing;
+      if (!interrupted) delete t.finishing;
       runs.delete(t.id);
       run.markExited();
       if (run.stopReason === 'requeue') toQueue(t);
@@ -520,6 +527,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
   }
 
   // Push, retrying network errors with the network back-off (until the give-up time or a stop).
+  // A shutdown while waiting throws an error marked `shutdown`, which finish leaves for recovery.
   async function pushWithRetry(t, wt, run) {
     const since = clock.now();
     for (let attempt = 0; ; attempt++) {
@@ -527,14 +535,16 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
         return await git.push(wt.path, t.branch);
       } catch (e) {
         const wait = limits.backoff(attempt);
-        if (run.stopReason || limits.classify({ stderr: e.message }).kind !== 'network' ||
-            clock.now() + wait - since > limits.GIVE_UP_MS) throw e;
+        const network = limits.classify({ stderr: e.message }).kind === 'network';
+        if (network && run.stopReason === 'shutdown') throw Object.assign(new Error('The runner stopped before the push'), { shutdown: true });
+        if (run.stopReason || !network || clock.now() + wait - since > limits.GIVE_UP_MS) throw e;
         store.log(t, 'Error', 'Could not reach ' + wt.slug + ' to push. Trying again in ' + showWait(wait), { mono: e.message });
         await new Promise((resolve) => {
           const timer = clock.setTimeout(resolve, wait);
           run.wake = () => { clock.clearTimeout(timer); resolve(); };
         });
         run.wake = null;
+        if (run.stopReason === 'shutdown') throw Object.assign(new Error('The runner stopped before the push'), { shutdown: true });
         if (run.stopReason) throw e;
       }
     }
@@ -581,6 +591,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
           store.log(t, 'PR', 'Branch is on GitHub. Open the link to create a pull request', { mono: wt.compareUrl });
         }
       } catch (e) {
+        if (e.shutdown) throw e;
         wt.error = e.message;
         store.log(t, 'Error', 'Could not finish ' + wt.label, { mono: e.message });
       }
@@ -595,6 +606,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
     t.status = 'failed';
     t.pause = null;
     delete t.reconnect;
+    delete t.limitRetry;
     t.error = String(why || 'Unknown error').slice(0, 600);
     store.log(t, 'Error', 'The agent stopped', { mono: t.error });
   }

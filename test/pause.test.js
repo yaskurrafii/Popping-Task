@@ -33,6 +33,7 @@ function fakeClock(start) {
   return {
     now: () => now,
     setTimeout(fn, ms) { const h = { at: now + ms, fn }; timers.push(h); return h; },
+    pending: () => timers.length,
     clearTimeout(h) { timers = timers.filter((x) => x !== h); },
     advance(ms) {
       now += ms;
@@ -135,7 +136,8 @@ test('limit → paused with note, device.status limit, no new run, resumes after
   assert.deepStrictEqual(t.pause, { kind: 'limit', until: resetAt, note });
   assert.strictEqual(t.error, null);
   await until(() => hub.store.task(id).status === 'paused' && device.limit);
-  assert.deepStrictEqual(device.limit, { until: resetAt, note });
+  // the hub is told when the runner will really resume (reset + 60 s), so it dispatches nothing before
+  assert.deepStrictEqual(device.limit, { until: resetAt + 60e3, note });
   assert.deepStrictEqual(hub.store.task(id).pause, { kind: 'limit', until: resetAt, note });
 
   // no new run: a `run` that still arrives is acked and handed back to the queue
@@ -250,8 +252,15 @@ test('5 quick deaths → failed', async () => {
   const id = await newTask('Job');
   await until(() => runner.store.task(id) && runner.store.task(id).status === 'paused');
   const t = runner.store.task(id);
+  // the back-off keeps climbing across quick deaths: 30 s, 1, 2, 5, 5 min
+  const waits = [30e3, 60e3, 120e3, 300e3, 300e3];
   for (let i = 1; i <= 5; i++) {
-    clock.advance(30e3); // the network check passes, the resumed agent dies at once
+    if (i > 1) {
+      clock.advance(30e3);
+      await new Promise((r) => setTimeout(r, 100));
+      assert.strictEqual(netChecks, i - 1, 'checked too early before resume ' + i);
+    }
+    clock.advance(waits[i - 1] - (i > 1 ? 30e3 : 0)); // the network check passes, the resumed agent dies at once
     await until(() => agentRuns().length === i + 1 && !runner.agent.isRunning(id) && (t.status === 'paused' || t.status === 'failed'));
   }
   assert.strictEqual(t.status, 'failed');
@@ -268,17 +277,21 @@ test('a resume that keeps working for 2 minutes resets the quick-death count', a
   const id = await newTask('Job');
   const t = () => runner.store.task(id);
   await until(() => t() && t().status === 'paused');
+  const waits = [30e3, 60e3, 120e3, 300e3, 300e3];
   for (let i = 1; i <= 4; i++) {
-    clock.advance(30e3);
+    clock.advance(waits[i - 1]);
     await until(() => agentRuns().length === i + 1 && !runner.agent.isRunning(id) && t().status === 'paused');
   }
   // the 5th resume runs for over 2 minutes before the connection drops again
   writeScript([init, { sleep: 400 }, ...errorResult(NET_ERROR).slice(1)]);
-  clock.advance(30e3);
+  clock.advance(waits[4]);
   await until(() => runner.agent.isRunning(id) && agentRuns().length === 6);
   clock.advance(3 * MIN);
   await until(() => !runner.agent.isRunning(id) && t().status === 'paused');
   assert.strictEqual(t().pause.note, 'Reconnecting');
+  // a new episode: no quick deaths counted, back-off from 30 s again
+  assert.strictEqual(t().reconnect.quick, 0);
+  assert.strictEqual(t().reconnect.attempt, 0);
 });
 
 test('push network error retried without rerunning agent', async () => {
@@ -347,7 +360,7 @@ test('a limit pause survives a runner restart', async () => {
   await startRunnerNow();
   const t = runner.store.task(id);
   assert.strictEqual(t.status, 'paused');
-  await until(() => device.limit && device.limit.until === resetAt);
+  await until(() => device.limit && device.limit.until === resetAt + 60e3);
   assert.strictEqual(agentRuns().length, 1);
 
   process.env.FAKE_CLAUDE_CHECK = OK_CHECK;
@@ -356,4 +369,93 @@ test('a limit pause survives a runner restart', async () => {
   await until(() => t.status === 'review');
   assert.strictEqual(agentRuns().length, 2);
   await until(() => device.limit === null);
+});
+
+test('shutdown during the push back-off: the push is retried after a restart, the agent is not rerun', async () => {
+  const bare = path.join(base, 'remote.git');
+  git(base, 'init', '-q', '--bare', bare);
+  git(repo, 'remote', 'add', 'origin', 'https://github.com/acme/app.git');
+  git(repo, 'config', 'url.' + bare.split(path.sep).join('/') + '.pushInsteadOf', 'https://github.com/acme/app.git');
+  const realPush = gitLib.push;
+  let pushes = 0;
+  gitLib.push = (...args) => {
+    pushes++;
+    if (pushes === 1) return Promise.reject(new Error("fatal: unable to access 'https://github.com/acme/app.git/': Could not resolve host: github.com"));
+    return realPush(...args);
+  };
+  try {
+    writeScript([init, { write: { file: 'new.txt', text: 'hi\n' } }, ...okResult.slice(1)]);
+    const id = await newTask('Job');
+    await until(() => pushes === 1);
+    await new Promise((r) => setTimeout(r, 100));
+    await runner.stop(); // shutdown while waiting to retry the push
+
+    const saved = JSON.parse(fs.readFileSync(path.join(base, 'runner', 'data', 'tasks.json'), 'utf8')).tasks.find((x) => x.id === id);
+    assert.strictEqual(saved.status, 'doing');
+    assert.strictEqual(saved.finishing, true);
+    assert.ok(!saved.worktrees[0].error);
+
+    writeScript([{ fail: 'the agent must not run again' }]);
+    await startRunnerNow();
+    const t = runner.store.task(id);
+    await until(() => t.status === 'review');
+    assert.strictEqual(pushes, 2);
+    assert.strictEqual(agentRuns().length, 1);
+    assert.ok(t.worktrees[0].pushed);
+    assert.strictEqual(git(bare, 'show', t.branch + ':new.txt'), 'hi');
+    assert.strictEqual(git(repo, 'rev-list', '--count', t.branch), '2'); // committed once
+  } finally {
+    gitLib.push = realPush;
+  }
+});
+
+test('5 limit resumes that hit the limit again within 2 minutes → failed', async () => {
+  writeScript(errorResult('Claude AI usage limit reached'));
+  process.env.FAKE_CLAUDE_CHECK = OK_CHECK; // the check passes, but every run hits the limit again
+  const id = await newTask('Job');
+  await until(() => runner.store.task(id) && runner.store.task(id).status === 'paused');
+  const t = runner.store.task(id);
+  for (let i = 1; i <= 5; i++) {
+    clock.advance(15 * MIN);
+    await until(() => agentRuns().length === i + 1 && !runner.agent.isRunning(id) && (t.status === 'paused' || t.status === 'failed'));
+  }
+  assert.strictEqual(t.status, 'failed');
+  assert.match(t.error, /usage limit 5 times in a row within 2 minutes of resuming/);
+  assert.strictEqual(t.pause, null);
+  clock.advance(60 * MIN);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.strictEqual(agentRuns().length, 6);
+});
+
+test('a second Resume now while one is running says so', async () => {
+  writeScript(errorResult('Claude AI usage limit reached'));
+  const id = await newTask('Job');
+  await until(() => runner.store.task(id) && runner.store.task(id).status === 'paused');
+  const t = runner.store.task(id);
+  process.env.FAKE_CLAUDE_CHECK = JSON.stringify([{ sleep: 300 }, { line: { type: 'result', subtype: 'success', is_error: false, result: 'OK' } }, { exit: 0 }]);
+  writeScript(okResult);
+  await Promise.all([
+    runner.commands.handle({ id: 'r1', type: 'resume', taskId: id, payload: {} }),
+    runner.commands.handle({ id: 'r2', type: 'resume', taskId: id, payload: {} })
+  ]);
+  assert.strictEqual(checks().length, 1);
+  await until(() => t.status === 'review');
+  await until(() => hub.store.task(id).log.some((e) => e.text === 'A resume is already in progress on this device'));
+  assert.strictEqual(agentRuns().length, 2);
+});
+
+test('after stop() no limit or network timer is armed', () => {
+  const { createPauser } = require('../runner/recovery');
+  const c = fakeClock(Date.now());
+  const tasks = [{ id: 'a', status: 'doing' }, { id: 'b', status: 'doing' }];
+  const store = { db: { tasks }, task: (id) => tasks.find((x) => x.id === id), save() {}, log() {} };
+  const agent = { runningIds: () => [], isRunning: () => false, fail() {} };
+  const p = createPauser({ store, agent, cfg: { deviceName: 'Laptop' }, clock: c, netCheck: async () => true });
+  p.stop();
+  p.limit(tasks[0], null);
+  p.network(tasks[1]);
+  p.restore();
+  assert.strictEqual(c.pending(), 0);
+  assert.strictEqual(tasks[0].status, 'paused');
+  assert.strictEqual(tasks[1].status, 'paused');
 });

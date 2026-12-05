@@ -82,3 +82,25 @@ test('unknown error → kind error', () => {
   // numbers in the result's other fields (token counts) are not read as HTTP statuses
   assert.deepStrictEqual(limits.classify({ result: { result: 'Broke', usage: { input_tokens: 429, output_tokens: 529 } }, stderr: '', code: 1 }), { kind: 'error' });
 });
+
+test('not a limit: "Context limit reached" and a stray 429 in tool output', () => {
+  assert.deepStrictEqual(limits.classify({ result: { result: 'Context limit reached · /compact or /clear to continue', is_error: true }, stderr: '', code: 1 }), { kind: 'error' });
+  assert.deepStrictEqual(limits.classify({ result: { result: 'Prompt is too long: context window limit reached' }, stderr: '', code: 1 }), { kind: 'error' });
+  assert.deepStrictEqual(limits.classify({ result: null, stderr: 'Test failed at app.js:429\nexpected 429 rows, got 0', code: 1 }), { kind: 'error' });
+  assert.deepStrictEqual(limits.classify({ result: null, stderr: 'git: rate limit reached for this repo? no', code: 1 }), { kind: 'error' });
+  // Claude's own wordings still are
+  for (const text of ['Claude AI usage limit reached|1796457600', '5-hour limit reached ∙ resets 3pm', 'Weekly limit reached ∙ resets Dec 9, 5pm',
+    "You've hit your session limit · resets 3pm", 'API Error: 429 {"type":"error"}', '{"type":"rate_limit_error"}']) {
+    assert.strictEqual(limits.classify({ result: null, stderr: text, code: 1 }).kind, 'limit', text);
+  }
+});
+
+test('resets Dec 9, 5pm (date form)', () => {
+  const now = Date.UTC(2026, 11, 5, 10, 0);
+  assert.strictEqual(limits.parseReset('Weekly limit reached ∙ resets Dec 9, 5pm', now, 'UTC'), Date.UTC(2026, 11, 9, 17, 0));
+  assert.strictEqual(limits.parseReset('resets Dec 9 at 5:30pm', now, 'UTC'), Date.UTC(2026, 11, 9, 17, 30));
+  assert.strictEqual(limits.parseReset('resets Dec 9', now, 'UTC'), Date.UTC(2026, 11, 9, 0, 0));
+  // a date already past this year is next year's; the bracketed zone is used
+  assert.strictEqual(limits.parseReset('resets Jan 2, 9am (Asia/Jakarta)', now, 'UTC'), Date.UTC(2027, 0, 2, 2, 0));
+  assert.strictEqual(limits.parseReset('resets December 9, 5pm', now, 'UTC'), Date.UTC(2026, 11, 9, 17, 0));
+});

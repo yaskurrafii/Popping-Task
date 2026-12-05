@@ -66,28 +66,38 @@ function hhmm(ts) {
 }
 
 // Pauses tasks and resumes them later. The agent calls limit()/network() when a run ends that way.
-// t.reconnect ({since, quick, resumedAt}) is a local field (not sent to the hub) that counts toward
-// the network give-up rule; it is kept in tasks.json so it survives a restart.
+// Two local task fields (not sent to the hub, kept in tasks.json so they survive a restart):
+// - t.reconnect {since, quick, attempt, resumedAt}: network give-up rule and back-off step;
+// - t.limitRetry {quick, resumedAt}: limit resumes that hit the limit again within 2 minutes.
 function createPauser({ store, agent, cfg = {}, outbox = null, clock = limits.realClock, netCheck = apiReachable }) {
-  let limit = null; // {until, note} while this device's Claude login is at its limit
+  let limit = null; // {until, note} while this device's Claude login is at its limit (until = reset time)
+  let checking = false; // the limit check is running: the hub sees the limit as active with no end
   let limitTimer = null;
   const netTimers = new Map(); // taskId -> timer
   let resuming = false;
+  let resumeNowBusy = false;
   let stopped = false;
 
   const device = () => cfg.deviceName || 'this device';
   const limitedTasks = () => store.db.tasks.filter((t) => t.status === 'paused' && t.pause && t.pause.kind === 'limit');
+  // What the hub gets: until is when this runner will actually check and resume (reset + margin),
+  // so the hub does not dispatch to it before that.
+  const hubLimit = () => (limit ? {
+    until: limit.until != null && !checking ? limit.until + limits.LIMIT_MARGIN_MS : null,
+    note: limit.note
+  } : null);
   const pushStatus = () => {
-    if (outbox) outbox.push({ type: 'device.status', limit, running: agent.runningIds().length });
+    if (outbox) outbox.push({ type: 'device.status', limit: hubLimit(), running: agent.runningIds().length });
   };
 
   // Check again at until + 60 s, or in 15 min without a reset time. Every limited task shows the same note.
   function armLimit(until, { quiet = false } = {}) {
     if (limitTimer) clock.clearTimeout(limitTimer);
+    limitTimer = null;
     const now = clock.now();
     const at = until != null ? until + limits.LIMIT_MARGIN_MS : now + limits.LIMIT_RETRY_MS;
     limit = { until, note: 'Claude limit reached on ' + device() + ', resumes at ' + hhmm(until != null ? until : at) };
-    limitTimer = clock.setTimeout(() => { limitTimer = null; checkLimit(); }, Math.max(0, at - now));
+    if (!stopped) limitTimer = clock.setTimeout(() => { limitTimer = null; checkLimit(); }, Math.max(0, at - now));
     for (const t of limitedTasks()) t.pause = { kind: 'limit', until, note: limit.note };
     store.save();
     if (!quiet) pushStatus();
@@ -101,6 +111,17 @@ function createPauser({ store, agent, cfg = {}, outbox = null, clock = limits.re
   }
 
   function onLimit(t, until) {
+    // A resume that hits the limit again within 2 minutes although the check passed: after 5 in a
+    // row this is not a limit the check can see (or not a limit at all), so the task stops.
+    const now = clock.now();
+    let rec = t.limitRetry;
+    if (rec && rec.resumedAt != null && now - rec.resumedAt < limits.QUICK_DEATH_MS) rec.quick++;
+    else rec = { quick: 0 };
+    delete rec.resumedAt;
+    t.limitRetry = rec;
+    if (rec.quick >= limits.QUICK_DEATHS) {
+      return agent.fail(t, 'Claude reported its usage limit ' + limits.QUICK_DEATHS + ' times in a row within 2 minutes of resuming, although the limit check passed each time.');
+    }
     // A known reset time wins over none; of two, the later one.
     if (until == null) until = limit ? limit.until : null;
     else if (limit && limit.until != null) until = Math.max(until, limit.until);
@@ -114,7 +135,14 @@ function createPauser({ store, agent, cfg = {}, outbox = null, clock = limits.re
 
   async function checkLimit() {
     if (stopped) return;
-    const r = await claudeWorks(cfg, clock.now());
+    checking = true;
+    pushStatus(); // the reset + margin time has passed, but the limit holds until the check passes
+    let r;
+    try {
+      r = await claudeWorks(cfg, clock.now());
+    } finally {
+      checking = false;
+    }
     if (stopped) return;
     if (!r.ok) {
       armLimit(r.kind === 'limit' && r.until != null && r.until > clock.now() ? r.until : null);
@@ -135,6 +163,7 @@ function createPauser({ store, agent, cfg = {}, outbox = null, clock = limits.re
         if (stopped || limit) break;
         if (!store.task(t.id) || t.status !== 'paused' || agent.isRunning(t.id)) continue;
         store.log(t, 'Think', "Claude's usage limit has reset. Resuming the agent.");
+        t.limitRetry = Object.assign(t.limitRetry || { quick: 0 }, { resumedAt: clock.now() });
         try {
           await agent.start(t, { message: LIMIT_RESUME });
         } catch (e) {
@@ -157,10 +186,16 @@ function createPauser({ store, agent, cfg = {}, outbox = null, clock = limits.re
   function onNetwork(t) {
     const now = clock.now();
     let rec = t.reconnect;
-    if (!rec || (rec.resumedAt != null && now - rec.resumedAt >= limits.QUICK_DEATH_MS)) rec = { since: now, quick: 0 };
-    else if (rec.resumedAt != null) rec.quick++;
+    if (!rec || rec.resumedAt == null || now - rec.resumedAt >= limits.QUICK_DEATH_MS) {
+      if (!rec || rec.resumedAt != null) rec = { since: now, quick: 0, attempt: 0 }; // a new episode
+    } else {
+      // a quick death: count it, and keep climbing the back-off ladder
+      rec.quick++;
+      rec.attempt = (rec.attempt || 0) + 1;
+    }
     delete rec.resumedAt;
     t.reconnect = rec;
+    delete t.limitRetry;
     if (rec.quick >= limits.QUICK_DEATHS) {
       return agent.fail(t, 'The network connection dropped ' + limits.QUICK_DEATHS + ' times in a row, each time within 2 minutes of resuming.');
     }
@@ -168,32 +203,38 @@ function createPauser({ store, agent, cfg = {}, outbox = null, clock = limits.re
     t.error = null;
     t.pause = { kind: 'network', until: null, note: 'Reconnecting' };
     store.log(t, 'Error', 'Lost the connection to Claude. Reconnecting');
-    armNet(t, 0);
+    armNet(t);
   }
 
-  function armNet(t, attempt) {
+  // Wait for the back-off step in t.reconnect.attempt, then check the network.
+  function armNet(t) {
     if (netTimers.has(t.id)) clock.clearTimeout(netTimers.get(t.id));
-    netTimers.set(t.id, clock.setTimeout(() => checkNet(t.id, attempt), limits.backoff(attempt)));
+    netTimers.delete(t.id);
+    if (stopped) return;
+    const attempt = (t.reconnect && t.reconnect.attempt) || 0;
+    netTimers.set(t.id, clock.setTimeout(() => checkNet(t.id), limits.backoff(attempt)));
   }
 
   const netPaused = (t) => t && store.task(t.id) && t.status === 'paused' && t.pause && t.pause.kind === 'network' && !agent.isRunning(t.id);
 
-  async function checkNet(id, attempt) {
+  async function checkNet(id) {
     netTimers.delete(id);
     if (stopped || !netPaused(store.task(id))) return;
     const ok = await netCheck();
     const t = store.task(id);
     if (stopped || !netPaused(t)) return;
     if (ok) return resumeNet(t);
-    const since = (t.reconnect && t.reconnect.since) || clock.now();
-    if (clock.now() - since >= limits.GIVE_UP_MS) return agent.fail(t, 'Could not reach Claude for 6 hours.');
-    armNet(t, attempt + 1);
+    t.reconnect = t.reconnect || { since: clock.now(), quick: 0, attempt: 0 };
+    if (clock.now() - t.reconnect.since >= limits.GIVE_UP_MS) return agent.fail(t, 'Could not reach Claude for 6 hours.');
+    t.reconnect.attempt = (t.reconnect.attempt || 0) + 1;
+    store.save();
+    armNet(t);
   }
 
   async function resumeNet(t) {
     if (netTimers.has(t.id)) clock.clearTimeout(netTimers.get(t.id));
     netTimers.delete(t.id);
-    t.reconnect = Object.assign(t.reconnect || { since: clock.now(), quick: 0 }, { resumedAt: clock.now() });
+    t.reconnect = Object.assign(t.reconnect || { since: clock.now(), quick: 0, attempt: 0 }, { resumedAt: clock.now() });
     store.log(t, 'Think', 'The connection is back. Resuming the agent.');
     try {
       await agent.start(t, { message: NET_RESUME });
@@ -205,6 +246,16 @@ function createPauser({ store, agent, cfg = {}, outbox = null, clock = limits.re
   // The `resume` command (Resume now): run the check, and resume at once if it passes.
   async function resumeNow(t) {
     if (agent.isRunning(t.id) || t.status !== 'paused') return;
+    if (resuming || resumeNowBusy) return store.log(t, 'Think', 'A resume is already in progress on this device');
+    resumeNowBusy = true;
+    try {
+      return await resumeNowChecked(t);
+    } finally {
+      resumeNowBusy = false;
+    }
+  }
+
+  async function resumeNowChecked(t) {
     const kind = t.pause && t.pause.kind;
     if (kind === 'network') {
       if (!(await netCheck())) return store.log(t, 'Error', 'Claude still cannot be reached. Reconnecting');
@@ -232,7 +283,7 @@ function createPauser({ store, agent, cfg = {}, outbox = null, clock = limits.re
       armLimit(known.length ? Math.max(...known) : null, { quiet: true });
     }
     for (const t of store.db.tasks) {
-      if (t.status === 'paused' && t.pause && t.pause.kind === 'network') armNet(t, 0);
+      if (t.status === 'paused' && t.pause && t.pause.kind === 'network') armNet(t);
     }
   }
 
@@ -246,7 +297,7 @@ function createPauser({ store, agent, cfg = {}, outbox = null, clock = limits.re
   return {
     limit: onLimit, network: onNetwork, resumeNow, restore, stop,
     limited: () => !!limit,
-    currentLimit: () => limit
+    currentLimit: hubLimit
   };
 }
 

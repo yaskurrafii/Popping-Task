@@ -58,7 +58,7 @@ const ui = {
   model: storageGet('tp.model') || 'default',
   busy: false,
   devicesPanel: false,
-  pairBase: 0,
+  pairIds: null,         // device ids at the time the code was made
   pair: null,            // {code, expiresAt} from the last Add device
   folderDevice: null,    // device picked for Connect folder (board panel)
   modalDevice: null,     // device picked in the New board modal
@@ -106,6 +106,13 @@ function blocked(t) {
   if (!d) return 'Device removed';
   return d.online ? null : d.name + ' is offline';
 }
+function safeUrl(u) { return typeof u === 'string' && /^https:\/\//i.test(u); }
+// What to say about a running task whose device stopped answering.
+function offlineNote(t) {
+  const d = device(t.deviceId);
+  return t.waiting || (d ? d.name + ' went offline, still working locally' : 'Device removed');
+}
+function deviceOnline(id) { const d = device(id); return !!(d && d.online); }
 function lockAttr(t) {
   const why = blocked(t);
   return why ? ' disabled title="' + esc(why) + '"' : '';
@@ -157,7 +164,7 @@ async function api(method, url, body) {
   let data = {};
   try { data = await res.json(); } catch (e) { /* empty */ }
   if (res.status === 401 && url !== '/api/login') showLogin();
-  if (!res.ok) throw new Error(data.error || 'Request failed (' + res.status + ')');
+  if (!res.ok) throw Object.assign(new Error(data.error || 'Request failed (' + res.status + ')'), { status: res.status });
   return data;
 }
 
@@ -244,7 +251,9 @@ function renderMain() {
   ui.folderDevice = pickDevice(ui.folderDevice);
   setHtml($('#folder-device'), deviceOptions(ui.folderDevice));
   $('#folder-device').disabled = !(S.devices || []).length;
-  $('#folder-input').disabled = !ui.folderDevice;
+  const folderOk = deviceOnline(ui.folderDevice);
+  $('#folder-input').disabled = !folderOk;
+  $('#folder-panel form button').disabled = !folderOk;
   $('#folder-nodevice').hidden = !!(S.devices || []).length;
   $('#folder-suggestions').innerHTML = others.length
     ? '<span class="small muted">Or reuse a folder you already added:</span>' + others.map((f) =>
@@ -309,7 +318,7 @@ function card(t) {
     box = '<span class="mini stuck-box"><span class="mini-title orange-c">' + ICON.warn + 'No activity for ' + dur(secs(t.lastActivityAt)) + '</span>' +
       (last ? '<span class="mini-text">Last step: ' + esc(last.text) + '</span>' : '') + '</span>';
   } else if (h === 'offline') {
-    box = '<span class="mini wait-box"><span class="mini-title">' + ICON.warn + esc(t.waiting || 'Device offline') + '</span>' + (last ? '<span class="mini-text">Last step: ' + esc(last.text) + '</span>' : '') + '</span>';
+    box = '<span class="mini wait-box"><span class="mini-title">' + ICON.warn + esc(offlineNote(t)) + '</span>' + (last ? '<span class="mini-text">Last step: ' + esc(last.text) + '</span>' : '') + '</span>';
   } else if (h === 'paused') {
     const lim = !t.pause || t.pause.kind === 'limit';
     box = '<span class="mini pause-box"><span class="mini-title amber-c">' + ICON.warn + (lim ? 'Paused: usage limit' : 'Paused') + '</span><span class="mini-text">' + esc(pauseText(t)) + '</span></span>';
@@ -320,7 +329,7 @@ function card(t) {
   let note = '';
   if (t.status === 'queue') note = t.hold ? 'On hold. Click Start when ready.' : t.waiting ? '' : 'Waiting for a free agent';
   if (t.status === 'review') {
-    const prs = (t.worktrees || []).filter((w) => w.prUrl || w.compareUrl).length;
+    const prs = (t.worktrees || []).filter((w) => safeUrl(w.prUrl) || safeUrl(w.compareUrl)).length;
     const errs = (t.worktrees || []).filter((w) => w.error).length;
     note = errs ? errs + ' repo could not be pushed. Open for details' : prs ? prs + (prs === 1 ? ' branch' : ' branches') + ' on GitHub, ready for your review' : 'Finished. Open to review';
   }
@@ -356,7 +365,9 @@ function renderBoardModal() {
   ui.modalDevice = pickDevice(ui.modalDevice);
   setHtml($('#modal-folder-device'), deviceOptions(ui.modalDevice));
   $('#modal-folder-device').disabled = !(S.devices || []).length;
-  $('#modal-folder-input').disabled = !ui.modalDevice;
+  const modalOk = deviceOnline(ui.modalDevice);
+  $('#modal-folder-input').disabled = !modalOk;
+  $('#modal-folder-btn').disabled = !modalOk;
   $('#board-folder-options').innerHTML = opts || '<p class="small muted" style="margin:0">No folders yet. Add one below: a local folder that is a git repo, or a GitHub URL to clone.</p>';
   updateBoardHint();
 }
@@ -382,6 +393,7 @@ function openBoardModal() {
   $('#board-name-input').value = '';
   $('#modal-folder-input').value = '';
   ui.modalDevice = null;
+  $('#modal-folder-device')._html = null; // force the select to re-render with the device we pick now
   showError($('#modal-folder-error'), '');
   $('#board-modal').hidden = false;
   renderBoardModal();
@@ -418,8 +430,9 @@ function renderTaskModal() {
 
   $('#tm-meta').innerHTML = '<span class="small muted">' + esc(t.key) + '</span><span class="status-pill" style="background:' + st[1] + ';color:' + st[2] + '">' + st[0] + '</span>';
   $('#tm-title').textContent = t.title;
+  // An offline "doing" task already says it in the status box below.
   $('#tm-waiting').textContent = t.waiting || '';
-  $('#tm-waiting').hidden = !t.waiting;
+  $('#tm-waiting').hidden = !t.waiting || h === 'offline';
   const lk = lockAttr(t);
   const lkOn = !!blocked(t);
   const lkTitle = blocked(t) || '';
@@ -456,7 +469,7 @@ function renderTaskModal() {
       '<div class="chip-row"><button type="button" class="btn-dark" data-action="task-nudge" data-id="' + t.id + '"' + lk + '>Nudge agent</button>' +
       '<button type="button" class="btn-light" data-action="task-requeue" data-id="' + t.id + '"' + lk + '>Move back to queue</button></div></div>';
   } else if (h === 'offline') {
-    box = '<div class="box wait-b"><span class="box-title">' + ICON.warn + esc(t.waiting || 'Device offline') + '</span>' +
+    box = '<div class="box wait-b"><span class="box-title">' + ICON.warn + esc(offlineNote(t)) + '</span>' +
       '<p>The agent keeps going on the device. This page catches up when it reconnects.' + (last ? ' Last step seen: <strong>' + esc(last.text) + '</strong>.' : '') + '</p></div>';
   } else if (h === 'paused') {
     const lim = !t.pause || t.pause.kind === 'limit';
@@ -473,8 +486,8 @@ function renderTaskModal() {
     const rows = (t.worktrees || []).map((w) => {
       let right = '';
       if (w.merged) right = '<span class="green-c small" style="font-weight:600">Merged</span>';
-      else if (w.prUrl) right = '<a href="' + esc(w.prUrl) + '" target="_blank" rel="noopener">Pull request #' + w.prNumber + '</a>';
-      else if (w.compareUrl) right = '<a href="' + esc(w.compareUrl) + '" target="_blank" rel="noopener">Create pull request</a>';
+      else if (w.prUrl) right = safeUrl(w.prUrl) ? '<a href="' + esc(w.prUrl) + '" target="_blank" rel="noopener">Pull request #' + esc(w.prNumber) + '</a>' : '<span class="small muted">Pull request #' + esc(w.prNumber) + '</span>';
+      else if (w.compareUrl) right = safeUrl(w.compareUrl) ? '<a href="' + esc(w.compareUrl) + '" target="_blank" rel="noopener">Create pull request</a>' : '<span class="small muted">Pull request not available</span>';
       else if (w.error) right = '<span class="red-c small">' + esc(w.error) + '</span>';
       else if (!w.committed) right = '<span class="small muted">No changes</span>';
       else right = '<span class="small muted">Committed locally</span>';
@@ -543,7 +556,7 @@ async function run(fn, errEl) {
   try {
     await fn();
   } catch (e) {
-    if (errEl) showError(errEl, e.message);
+    if (e.status === 401) { /* the login screen is already showing */ } else if (errEl) showError(errEl, e.message);
     else alert(e.message);
   } finally {
     ui.busy = false;
@@ -555,6 +568,7 @@ async function run(fn, errEl) {
 async function addFolderFrom(input, errEl, btn, deviceId) {
   const value = input.value.trim();
   if (!deviceId) return showError(errEl, 'Add a device first');
+  if (!deviceOnline(deviceId)) return showError(errEl, (device(deviceId) || { name: 'The device' }).name + ' is offline');
   if (!value) return showError(errEl, 'Enter a folder path or a GitHub URL');
   const label = btn.textContent;
   btn.textContent = /^(https?:|git@)/i.test(value) ? 'Cloning…' : 'Checking…';
@@ -594,7 +608,7 @@ function renderDevices() {
       (lim ? '<span class="small amber-c">Claude limit reached' + (limitTime(d) ? ', resumes ' + limitTime(d) : ', checking again soon') + '</span>' : '') + '</div>' +
       '<button type="button" class="btn-text danger" data-action="remove-device" data-id="' + esc(d.id) + '" aria-label="Remove ' + esc(d.name) + '">Remove</button></div>';
   }).join('') : '<p class="muted" style="margin:0">No devices yet. Add one to start running tasks.</p>');
-  if (ui.pair && (S.devices || []).length > ui.pairBase) ui.pair = null; // the device paired: done
+  if (ui.pair && (S.devices || []).some((d) => !ui.pairIds.has(d.id))) ui.pair = null; // the device paired: done
   $('#pair-box').hidden = !ui.pair;
   if (ui.pair) {
     $('#pair-code').textContent = pairLeft() ? ui.pair.code : 'Expired';
@@ -692,13 +706,13 @@ const actions = {
   'close-devices': () => closeDevices(),
   'add-device': () => run(async () => {
     ui.pair = await api('POST', '/api/devices/pair-code');
-    ui.pairBase = (S.devices || []).length;
+    ui.pairIds = new Set((S.devices || []).map((d) => d.id));
     renderDevices();
   }, $('#devices-error')),
   'remove-device': (el) => {
     const d = device(el.dataset.id);
     if (!d || !confirm('Remove ' + d.name + '? Its folders and tasks stay here but can no longer run until you pair a device again.')) return;
-    run(() => api('DELETE', '/api/devices/' + d.id), $('#devices-error'));
+    run(() => api('DELETE', '/api/devices/' + encodeURIComponent(d.id)), $('#devices-error'));
   },
   logout: async () => {
     try { await api('POST', '/api/logout'); } catch (e) { /* ignore */ }
@@ -771,8 +785,9 @@ document.addEventListener('submit', async (e) => {
 });
 
 $('#board-name-input').addEventListener('input', updateBoardHint);
-$('#folder-device').addEventListener('change', (e) => { ui.folderDevice = e.target.value; });
-$('#modal-folder-device').addEventListener('change', (e) => { ui.modalDevice = e.target.value; });
+// Invalidate the setHtml cache so the next render rewrites the select from ui.* again.
+$('#folder-device').addEventListener('change', (e) => { ui.folderDevice = e.target.value; e.target._html = null; renderMain(); });
+$('#modal-folder-device').addEventListener('change', (e) => { ui.modalDevice = e.target.value; e.target._html = null; renderBoardModal(); });
 $('#task-input').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) actions['send-task']();
 });
@@ -822,13 +837,6 @@ async function start() {
   } catch (e) { /* hub unreachable: the connection banner shows */ }
   connect();
 }
-
-// The hub only pushes state when something changes, but a device going offline is just time passing:
-// fetch the state every few seconds so Online/Offline and the disabled buttons stay current.
-setInterval(async () => {
-  if (!S || !es || es.readyState !== 1) return;
-  try { applyState(await api('GET', '/api/state')); } catch (e) { /* the stream's error handler deals with outages */ }
-}, 5000);
 
 // Refresh relative times and stuck detection every second (no inputs are re-rendered here).
 setInterval(() => {

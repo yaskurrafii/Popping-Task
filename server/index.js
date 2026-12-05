@@ -463,11 +463,25 @@ async function createHub(opts) {
   const actualPort = server.address().port;
   store.save();
 
+  // Time passing changes what clients should show (a device goes offline, a limit ends) without any
+  // store change, so push the state when a device's online flag or a task's waiting note flips.
+  const liveSig = () => {
+    const at = Date.now();
+    return JSON.stringify([devices.publicList().map((d) => [d.id, d.online]), store.db.tasks.map((t) => scheduler.waitingNote(t, at))]);
+  };
+  let lastSig = liveSig();
+  const watchTimer = setInterval(() => {
+    const sig = liveSig();
+    if (sig !== lastSig) { lastSig = sig; broadcast(); }
+  }, opts.watchMs || 5000);
+  watchTimer.unref();
+
   const urlHost = host === '0.0.0.0' || host === '::' ? 'localhost' : host;
   return {
     url: 'http://' + (urlHost.includes(':') ? '[' + urlHost + ']' : urlHost) + ':' + actualPort,
     store,
     async close() {
+      clearInterval(watchTimer);
       clearTimeout(broadcastTimer);
       broadcastTimer = null;
       clearFolderWaiters();

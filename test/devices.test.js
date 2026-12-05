@@ -97,3 +97,35 @@ test('GET /api/devices reports online within 30 s of last contact', async () => 
   assert.strictEqual(d.online, false);
   assert.strictEqual(devices.isOnline(hub.store.db.devices[0], clock - 20000), true);
 });
+
+test('hub pushes SSE state when a device flips from online to offline', async () => {
+  await hub.close();
+  hub = await startHub({ password: 'pw', watchMs: 20 });
+  cookie = await hub.login();
+  const { code } = await pairCode();
+  const { token, deviceId } = (await pair(code, 'Laptop')).json;
+  devices.authRunner(bearer(token)); // seen at the fake clock
+  const res = await fetch(hub.url + '/api/events', { headers: { Cookie: cookie } });
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  const nextState = async () => {
+    for (;;) {
+      const i = buf.indexOf('\n\n');
+      if (i >= 0) {
+        const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+        if (chunk.startsWith('event: state')) return JSON.parse(chunk.split('data: ')[1]);
+        continue;
+      }
+      const { value, done } = await reader.read();
+      if (done) throw new Error('stream ended');
+      buf += dec.decode(value);
+    }
+  };
+  const first = await nextState();
+  assert.strictEqual(first.devices.find((d) => d.id === deviceId).online, true);
+  clock += 31 * 1000; // past the 30 s online window
+  const next = await Promise.race([nextState(), new Promise((_, rej) => setTimeout(() => rej(new Error('no push after the flip')), 3000))]);
+  assert.strictEqual(next.devices.find((d) => d.id === deviceId).online, false);
+  await reader.cancel();
+});

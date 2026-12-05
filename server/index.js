@@ -13,6 +13,7 @@ const runner = require('./runner');
 
 const { createAuth } = require('./auth');
 const devices = require('./devices');
+const { applyEvent } = require('./events');
 
 const WEB = path.join(ROOT, 'web');
 const WORKSPACE = path.join(ROOT, 'workspace');
@@ -349,6 +350,29 @@ route('GET', /^\/runner\/ping$/, (req) => {
   return { ok: true, deviceId: device.id };
 });
 
+route('GET', /^\/runner\/commands$/,(req, res) => {
+  const device = devices.authRunner(req);
+  if (!device) throw new HttpError(401, 'Unknown or removed device');
+  devices.pollCommands(device, req, res, new URL(req.url, 'http://localhost').searchParams.get('wait'));
+  return undefined;
+});
+
+route('POST', /^\/runner\/events$/,async (req) => {
+  const device = devices.authRunner(req);
+  if (!device) throw new HttpError(401, 'Unknown or removed device');
+  const body = await readBody(req);
+  let changed = false;
+  for (const ev of Array.isArray(body.events) ? body.events : []) {
+    if (!ev || !Number.isInteger(ev.seq) || ev.seq <= (device.lastSeq || 0)) continue;
+    applyEvent(device, ev);
+    device.lastSeq = ev.seq;
+    changed = true;
+  }
+  devices.ack(device.id, body.ack);
+  if (changed) store.save();
+  return { ackSeq: device.lastSeq || 0 };
+});
+
 // ---------- server ----------
 
 function serveStatic(req, res, pathname) {
@@ -425,6 +449,7 @@ async function createHub(opts) {
     async close() {
       clearTimeout(broadcastTimer);
       broadcastTimer = null;
+      devices.releasePolls();
       for (const c of clients) c.end();
       clients.clear();
       await new Promise((resolve) => {

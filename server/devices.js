@@ -12,11 +12,15 @@ let now = () => Date.now();
 let codes = new Map(); // code -> expiresAt
 let fails = 0;
 let lockedUntil = 0;
+let waiters = new Map(); // deviceId -> Set of open long-polls {res, timer}
 
 function setNow(fn) { now = fn || (() => Date.now()); }
 
 // Forget pending codes and lockout state (a fresh hub starts clean).
-function reset() { codes = new Map(); fails = 0; lockedUntil = 0; }
+function reset() {
+  releasePolls();
+  codes = new Map(); fails = 0; lockedUntil = 0;
+}
 
 function hash(token) {
   return crypto.createHash('sha256').update(String(token)).digest('hex');
@@ -58,7 +62,7 @@ function pair(code, name) {
   const token = crypto.randomBytes(32).toString('hex');
   const device = {
     id: store.id('d'), name, tokenHash: hash(token), createdAt: now(), lastSeenAt: null,
-    maxConcurrent: 2, claudeOk: null, limit: null, removed: false
+    maxConcurrent: 2, claudeOk: null, limit: null, removed: false, lastSeq: 0
   };
   list().push(device);
   store.save();
@@ -82,6 +86,8 @@ function authRunner(req) {
 }
 
 function isOnline(device, at) {
+  const w = waiters.get(device.id);
+  if (w && w.size) return true;
   return !!device.lastSeenAt && (at === undefined ? now() : at) - device.lastSeenAt <= ONLINE_MS;
 }
 
@@ -100,4 +106,59 @@ function remove(id) {
   store.save();
 }
 
-module.exports = { setNow, reset, createPairCode, pair, authRunner, isOnline, publicList, remove };
+// ---------- command queue and long-poll ----------
+
+function queue(deviceId) {
+  if (!store.db.commands) store.db.commands = {};
+  return store.db.commands[deviceId] || (store.db.commands[deviceId] = []);
+}
+
+function enqueue(deviceId, { type, taskId, payload }) {
+  const command = { id: store.id('c'), type, taskId: taskId || null, payload: payload === undefined ? null : payload, at: now() };
+  queue(deviceId).push(command);
+  store.save();
+  const w = waiters.get(deviceId);
+  if (w) for (const p of Array.from(w)) finishPoll(deviceId, p, queue(deviceId));
+  return command;
+}
+
+function finishPoll(deviceId, p, commands) {
+  clearTimeout(p.timer);
+  const w = waiters.get(deviceId);
+  if (w) { w.delete(p); if (!w.size) waiters.delete(deviceId); }
+  if (!p.res.writableEnded && !p.res.destroyed) {
+    p.res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    p.res.end(JSON.stringify({ commands }));
+  }
+}
+
+// Answer now if commands are pending, else hold the request open up to waitSec.
+function pollCommands(device, req, res, waitSec) {
+  const pending = queue(device.id);
+  const secs = Math.max(0, Math.min(Number(waitSec) || 0, 25));
+  const p = { res, timer: null };
+  if (pending.length || !secs) { finishPoll(device.id, p, pending); return; }
+  if (!waiters.has(device.id)) waiters.set(device.id, new Set());
+  waiters.get(device.id).add(p);
+  p.timer = setTimeout(() => finishPoll(device.id, p, []), secs * 1000);
+  req.on('close', () => {
+    clearTimeout(p.timer);
+    const w = waiters.get(device.id);
+    if (w) { w.delete(p); if (!w.size) waiters.delete(device.id); }
+  });
+}
+
+// Answer every open long-poll (used when the hub shuts down).
+function releasePolls() {
+  for (const [id, w] of Array.from(waiters)) for (const p of Array.from(w)) finishPoll(id, p, []);
+  waiters = new Map();
+}
+
+function ack(deviceId, ids) {
+  if (!Array.isArray(ids) || !ids.length) return;
+  const q = queue(deviceId);
+  const keep = q.filter((c) => !ids.includes(c.id));
+  if (keep.length !== q.length) { store.db.commands[deviceId] = keep; store.save(); }
+}
+
+module.exports = { enqueue, pollCommands, releasePolls, ack, setNow, reset, createPairCode, pair, authRunner, isOnline, publicList, remove };

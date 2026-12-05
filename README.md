@@ -9,33 +9,86 @@ A task board for AI coding agents. You write a task, Claude Code (`claude -p`) d
 - If the agent goes quiet for 3 minutes, the task is flagged **may be stuck**, with **Nudge** and **Move back to queue**.
 - If the agent needs a decision, it asks you through an `ask_user` tool. The task turns **purple**, and the agent waits until you answer in the popup.
 
+## Hub and runners
+
+Taskpilot has two parts:
+
+- **The hub** (`server/` + `web/`) holds the boards, tasks and activity log and serves the web UI. It never touches your repos. Run one hub, usually on your PC.
+- **Runners** (`runner/`) run on each machine that has repos. A runner connects out to the hub, receives tasks, runs `claude -p` in git worktrees, pushes branches and opens pull requests. Every folder you connect belongs to one device, and a task runs on the device that owns its folders.
+
+You can run the hub and a runner on the same PC, and add a runner on a laptop later.
+
 ## Requirements
 
 - Node.js 20 or newer
 - Git
-- [Claude Code](https://docs.claude.com/en/docs/claude-code) installed **and logged in**. Run `claude` once in a terminal and log in. Check with `claude auth status`.
+- [Claude Code](https://docs.claude.com/en/docs/claude-code) installed **and logged in** on every machine that runs a runner. Run `claude` once in a terminal and log in. Check with `claude auth status`.
 
 ## Run it
 
 ```bash
 git clone https://github.com/yaskurrafii/Popping-Task.git
 cd Popping-Task
-npm start
+npm run hub        # terminal 1: the hub, http://localhost:4321
+npm run runner     # terminal 2: a runner on this machine
 ```
 
-Open http://localhost:4321.
+On Windows you can also double-click `start-hub.cmd` and `start-runner.cmd`. Use them (or `npm.cmd run hub`, or `node server/index.js`) if PowerShell says "running scripts is disabled on this system" when you type `npm`.
 
-On Windows you can also double-click `start.cmd`. Use it (or `npm.cmd start`, or `node server/index.js`) if PowerShell says "running scripts is disabled on this system" when you type `npm start`.
+There are no npm dependencies. Hub settings go in `.env` (copy `.env.example`): `PORT` (default 4321), `HOST` (default `127.0.0.1`), `HUB_PASSWORD` (required if `HOST` is anything else, and recommended for phone access) and `STUCK_AFTER_SEC` (seconds without activity before a task is flagged as stuck, default 180).
 
-There are no npm dependencies. Optional settings go in `.env` (copy `.env.example`):
+## Pair a device
 
-| Setting | What it does |
+1. Open the hub in your browser, go to **Devices** and click **Add device**. You get a one-time pairing code that expires in 10 minutes.
+2. On the machine you want to add, start the runner (`start-runner.cmd` or `npm run runner`). The first time, it asks for the hub URL (for example `http://localhost:4321`, or the phone address below), the pairing code and a device name.
+3. The runner saves a token in `runner/config.json` (git-ignored) and connects. The device shows as online. Run `node runner/index.js --pair` to pair again.
+
+If you already used Taskpilot before the hub/runner split, the first device you pair takes over your existing folders and tasks.
+
+### Runner settings
+
+`runner/config.json` is created by pairing. These keys can be edited by hand (restart the runner afterwards):
+
+| Key | What it does |
 |---|---|
-| `GITHUB_TOKEN` | Opens and merges pull requests for you. Fine-grained token with **Pull requests** and **Contents** read/write on your repos. Without it, branches are still pushed and you get a "Create pull request" link. |
-| `MAX_CONCURRENT` | How many agents run at once (default 2). |
-| `STUCK_AFTER_SEC` | Seconds without activity before a task is flagged as stuck (default 180). |
-| `CLAUDE_BIN` | Path to `claude` if it is not on your PATH. |
-| `CLAUDE_ALLOWED_TOOLS` | Tools the agent may use without asking. |
+| `hubUrl`, `deviceName`, `token`, `deviceId` | Set by pairing. Keep `token` private. |
+| `maxConcurrent` | How many agents run at once on this device (default 2). |
+| `allowedRoots` | Folders the hub may connect or clone into on this device (default: your user home folder). |
+| `githubToken` | Optional. Opens and merges pull requests. Fine-grained token with **Pull requests** and **Contents** read/write on your repos. Without it, branches are still pushed and you get a "Create pull request" link. |
+| `claude` | `{ "bin": "claude", "prefixArgs": [] }`. Set `bin` to the full path if `claude` is not on your PATH. |
+| `allowedTools` | Tools the agent may use without asking. `null` means the default: file tools, Bash, TodoWrite and `ask_user`. git commit/push are always blocked. |
+
+## Use it from your phone
+
+The hub listens on `127.0.0.1` only. [Tailscale](https://tailscale.com) gives your phone a private HTTPS address to it without opening your PC to the internet.
+
+1. Install Tailscale on the PC and on the phone and sign in to the same account.
+2. Set `HUB_PASSWORD` in `.env` and restart the hub.
+3. On the PC run `tailscale serve --bg 4321`.
+4. On the phone open `https://<pc>.<tailnet>.ts.net` and log in.
+5. Use the browser's **Add to Home Screen** to install it as an app.
+
+Runners on other machines use that same `https://...ts.net` address as their hub URL.
+
+## Start automatically
+
+Two scripts, run from PowerShell in the project folder (add `-Remove` to undo, `-DryRun` to only print what would be registered):
+
+```powershell
+.\scripts\install-autostart.ps1 -Role hub      # task "Taskpilot Hub": starts at boot, asks once for your Windows password
+.\scripts\install-autostart.ps1 -Role runner   # task "Taskpilot Runner": starts when you log in
+```
+
+Both restart the process up to 3 times, a minute apart, if it crashes. If PowerShell blocks the script, run it with `powershell -ExecutionPolicy Bypass -File scripts\install-autostart.ps1 -Role hub`. Pair the runner once with `start-runner.cmd` before installing its task, because a scheduled task cannot answer the pairing prompt.
+
+To bring everything back after a power cut, also set the PC's BIOS/UEFI option **Restore on AC power loss = On** (the name varies: "AC Back", "After Power Loss"). The hub then starts at boot, and the runner at your next login (turn on Windows auto sign-in if the PC is unattended). Tasks that were running resume from their saved session.
+
+## When Claude hits its limit or the network drops
+
+- **Usage limit:** the runner pauses, the UI shows the device as paused, and the waiting tasks resume by themselves when the limit resets. Nothing is lost.
+- **Network drop:** agents pause until the internet is back. If only the hub is unreachable, the runner keeps working and stores events locally, then sends them when the connection returns so the board catches up.
+- **Runner or PC restarts:** tasks that were running are resumed from their saved session.
+- **Device offline:** its cards show "Waiting for <device>". You can still delete a task; the cleanup waits for the device.
 
 ## How a task runs
 
@@ -50,12 +103,13 @@ There are no npm dependencies. Optional settings go in `.env` (copy `.env.exampl
 ## Project layout
 
 ```
-server/   Backend: API, live updates, runs claude -p, git and GitHub
-web/      Frontend: index.html, app.css, app.js (served by the backend)
+server/   Hub: API, live updates, devices and pairing, scheduling
+runner/   Runner: runs claude -p, git and GitHub on each device
+web/      Frontend: index.html, app.css, app.js (served by the hub)
 ```
 
 ## Safety notes
 
-- The agent runs on your machine with your Claude Code login, and may run shell commands (`Bash`) inside the task worktree. Only give it repos you are fine with an agent changing. To limit this, set `CLAUDE_ALLOWED_TOOLS`.
-- The server listens on `127.0.0.1` only.
-- Data is stored in `data/db.json`, cloned repos in `workspace/`, and worktrees in `.taskpilot/`. All three are git-ignored.
+- The agent runs on your machine with your Claude Code login, and may run shell commands (`Bash`) inside the task worktree. Only give it repos you are fine with an agent changing. To limit this, set `allowedTools` in `runner/config.json`.
+- The hub listens on `127.0.0.1` only unless you set `HOST`, which then requires `HUB_PASSWORD`.
+- The hub stores data in `data/db.json`. Each runner keeps its state in `runner/data/`, cloned repos in `runner/workspace/` and worktrees in `runner/.taskpilot/`. All are git-ignored.

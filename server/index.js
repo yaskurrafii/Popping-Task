@@ -506,7 +506,6 @@ if (require.main === module) {
   const HOST = process.env.HOST || '127.0.0.1';
   createHub({ port: PORT, host: HOST }).then(() => {
     console.log('Taskpilot is running at http://localhost:' + PORT);
-    if (!process.env.GITHUB_TOKEN) console.log('No GITHUB_TOKEN set: branches are pushed, pull requests are opened from a link.');
     setInterval(() => scheduler.tick(), 2000);
     const exit = () => {
       try { store.flush(); } catch (e) { /* ignore */ }

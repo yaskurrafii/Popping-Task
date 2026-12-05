@@ -27,6 +27,7 @@ function load(dataDir) {
   db.folders = db.folders || [];
   db.boards = db.boards || [];
   db.tasks = db.tasks || [];
+  db.devices = db.devices || [];
   return db;
 }
 

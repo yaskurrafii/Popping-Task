@@ -12,6 +12,7 @@ const git = require('./git');
 const runner = require('./runner');
 
 const { createAuth } = require('./auth');
+const devices = require('./devices');
 
 const WEB = path.join(ROOT, 'web');
 const WORKSPACE = path.join(ROOT, 'workspace');
@@ -327,6 +328,27 @@ route('POST', /^\/internal\/answer$/, async (req) => {
   return runner.waitAnswer(str(body.id, 60), 25000);
 });
 
+route('POST', /^\/api\/devices\/pair-code$/, () => devices.createPairCode());
+
+route('GET', /^\/api\/devices$/, () => devices.publicList());
+
+route('DELETE', /^\/api\/devices\/([\w-]+)$/, (req, res, m) => {
+  devices.remove(m[1]);
+  return { ok: true };
+});
+
+// Runner endpoints authenticate with a device token, not the session cookie.
+route('POST', /^\/runner\/pair$/, async (req) => {
+  const body = await readBody(req);
+  return devices.pair(body.code, body.name);
+});
+
+route('GET', /^\/runner\/ping$/, (req) => {
+  const device = devices.authRunner(req);
+  if (!device) throw new HttpError(401, 'Unknown or removed device');
+  return { ok: true, deviceId: device.id };
+});
+
 // ---------- server ----------
 
 function serveStatic(req, res, pathname) {
@@ -386,6 +408,7 @@ async function createHub(opts) {
   });
 
   store.load(dataDir);
+  devices.reset();
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host, resolve);

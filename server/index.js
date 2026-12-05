@@ -8,15 +8,13 @@ const ROOT = path.join(__dirname, '..');
 if (require.main === module) loadEnv(path.join(ROOT, '.env'));
 
 const store = require('./store');
-const git = require('./git');
 
 const { createAuth } = require('./auth');
 const devices = require('./devices');
-const { applyEvent } = require('./events');
+const { applyEvent, waitForFolderResult, clearFolderWaiters } = require('./events');
 const scheduler = require('./scheduler');
 
 const WEB = path.join(ROOT, 'web');
-const WORKSPACE = path.join(ROOT, 'workspace');
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -119,34 +117,30 @@ function uniqueFolderName(base) {
   return name;
 }
 
-async function addFolder(input) {
+let folderTimeoutMs = 180000;
+
+// Ask the device's runner to inspect/clone the folder, then record what it reports.
+async function addFolder(deviceId, input) {
+  const d = typeof deviceId === 'string' && devices.get(deviceId);
+  if (!d || d.removed) throw bad('Pick a device first');
   input = str(input, 1000).replace(/^"(.*)"$/, '$1');
   if (!input) throw bad('Enter a folder path or a GitHub URL');
-  let dir;
-  if (git.isUrl(input)) {
-    const slug = git.parseSlug(input);
-    const name = (slug ? slug.split('/')[1] : path.basename(input).replace(/\.git$/, '')) || 'repo';
-    dir = path.join(WORKSPACE, name);
-    const existing = await git.inspect(dir);
-    if (!existing.exists) {
-      try { await git.clone(input, dir); } catch (e) { throw bad('Could not clone ' + input + ': ' + e.message); }
-    } else if (!existing.isRepo) {
-      throw bad('workspace/' + name + ' already exists and is not a git repo');
-    }
-  } else {
-    dir = path.resolve(input);
-  }
-  const info = await git.inspect(dir);
-  if (!info.exists) throw bad('Folder not found: ' + dir);
-  if (!info.isRepo) throw bad('"' + dir + '" is not a git repo. Each folder needs its own repo (run git init, or use the repo folder).');
-
-  const found = store.db.folders.find((f) => samePath(f.path, dir));
+  if (!devices.isOnline(d)) throw new HttpError(409, d.name + ' is offline');
+  const reqId = store.id('r');
+  const answer = waitForFolderResult(d.id, reqId, folderTimeoutMs);
+  devices.enqueue(d.id, { type: 'addFolder', payload: { reqId, input } });
+  const res = await answer;
+  if (res.error) throw bad(String(res.error));
+  const info = res.folder;
+  if (!info || typeof info.path !== 'string' || !info.path) throw bad('The device sent an invalid folder answer');
+  const found = store.db.folders.find((f) => f.deviceId === d.id && samePath(f.path, info.path));
   if (found) return found;
   const folder = {
     id: store.id('f'),
-    name: uniqueFolderName(path.basename(dir)),
-    path: dir,
-    repoRoot: info.root,
+    name: uniqueFolderName(str(info.name, 60) || path.basename(info.path) || 'folder'),
+    deviceId: d.id,
+    path: info.path,
+    repoRoot: info.repoRoot,
     remote: info.remote,
     slug: info.slug,
     defaultBranch: info.defaultBranch,
@@ -186,7 +180,7 @@ route('GET', /^\/api\/events$/, (req, res) => {
 
 route('POST', /^\/api\/folders$/, async (req) => {
   const body = await readBody(req);
-  return { folder: await addFolder(body.input) };
+  return { folder: await addFolder(body.deviceId, body.input) };
 });
 
 route('PATCH', /^\/api\/folders\/([\w-]+)$/, async (req, res, m) => {
@@ -426,6 +420,7 @@ async function createHub(opts) {
   if (!isLoopback(host) && !password) throw new Error('Set HUB_PASSWORD before listening on ' + host);
 
   const auth = createAuth(password);
+  folderTimeoutMs = opts.folderTimeoutMs || 180000;
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
@@ -475,6 +470,7 @@ async function createHub(opts) {
     async close() {
       clearTimeout(broadcastTimer);
       broadcastTimer = null;
+      clearFolderWaiters();
       devices.releasePolls();
       for (const c of clients) c.end();
       clients.clear();

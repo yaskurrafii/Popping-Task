@@ -3,6 +3,25 @@
 const store = require('./store');
 const { RUNNER_TASK_FIELDS, STATUSES } = require('../shared/protocol');
 
+// Pending addFolder requests: reqId -> {deviceId, resolve, timer}. The folder.result event settles them.
+const folderWaiters = new Map();
+
+function waitForFolderResult(deviceId, reqId, ms) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      folderWaiters.delete(reqId);
+      reject(Object.assign(new Error('The device did not answer in time'), { status: 504 }));
+    }, ms);
+    folderWaiters.set(reqId, { deviceId, resolve, timer });
+  });
+}
+
+// Drop every pending request (hub shutdown); their promises are abandoned, not settled.
+function clearFolderWaiters() {
+  for (const w of folderWaiters.values()) clearTimeout(w.timer);
+  folderWaiters.clear();
+}
+
 function ownedTask(device, ev) {
   const t = store.task(ev.taskId);
   return t && t.deviceId === device.id ? t : null;
@@ -44,9 +63,17 @@ function applyEvent(device, ev) {
       store.save();
       return;
     }
+    case 'folder.result': {
+      const w = folderWaiters.get(ev.reqId);
+      if (!w || w.deviceId !== device.id) return;
+      folderWaiters.delete(ev.reqId);
+      clearTimeout(w.timer);
+      w.resolve(ev);
+      return;
+    }
     default:
-      // folder.result and unknown types: handled by later tasks.
+      // unknown types are ignored.
   }
 }
 
-module.exports = { applyEvent };
+module.exports = { applyEvent, waitForFolderResult, clearFolderWaiters };

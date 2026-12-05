@@ -5,6 +5,7 @@
 const fs = require('fs');
 const path = require('path');
 const folders = require('./folders');
+const { validKey, badKeyMessage } = require('./agent');
 
 const KEEP_HANDLED = 500;
 
@@ -36,6 +37,13 @@ function create({ cfg, store, agent, outbox, dataDir, workspace }) {
       if (!id || store.isDeleted(id)) return;
       const existing = store.task(id);
       if (existing && (agent.isRunning(id) || existing.status === 'review' || existing.status === 'done')) return;
+      // The key names folders on disk; refuse anything but the hub's 'T-<number>'.
+      if (!validKey(p.key)) {
+        const error = badKeyMessage(p.key);
+        outbox.push({ type: 'task.update', taskId: id, patch: { status: 'failed', error } });
+        outbox.push({ type: 'task.log', taskId: id, entry: { kind: 'Error', text: 'The agent stopped', mono: error } });
+        return;
+      }
       const t = store.upsert(Object.assign({}, p, { id }));
       await agent.start(t);
     },

@@ -242,6 +242,7 @@ test('hostile worktrees and branch "main" from the hub are ignored', async () =>
   const t = hubTask('Be safe', {
     branch: 'main',
     worktrees: [
+      { repoRoot: repoDir(), path: path.join(base, 'runner', '.taskpilot', 'worktrees', 'T-2', 'app') }, // another task's checkout
       { repoRoot: evil, path: evil, label: 'evil' }, // repo not allowed
       { repoRoot: repoDir(), path: evil, label: 'app' }, // allowed repo, path outside the runner's worktrees
       { repoRoot: repoDir(), path: repoDir(), label: 'app' } // the repo itself
@@ -257,6 +258,7 @@ test('hostile worktrees and branch "main" from the hub are ignored', async () =>
   assert.strictEqual(git(repoDir(), 'status', '--porcelain'), '');
   assert.strictEqual(git(evil, 'rev-list', '--count', 'main'), '1');
   assert.ok(!fs.existsSync(path.join(evil, 'safe.txt')));
+  assert.ok(!fs.existsSync(path.join(base, 'runner', '.taskpilot', 'worktrees', 'T-2')));
 
   // delete only removes the runner's own worktree, never the hub-supplied paths
   runner.store.task(t.id).worktrees.push({ repoRoot: evil, path: evil });
@@ -301,4 +303,83 @@ test('answer without a waiting agent keeps the question and logs nothing', async
   assert.deepStrictEqual(local.question, { id: 'q_stale', text: '?' });
   await runner.client.flush();
   assert.ok(!texts(t).includes('You answered: Yes'));
+});
+
+test('a task key that is not T-<number> is refused', async () => {
+  writeScript([init, result('ok'), { exit: 0 }]);
+  const t = hubTask('Bad key', { key: '..\..\evil' });
+  await until(() => t.status === 'failed');
+  assert.match(t.error, /^The hub sent an invalid task key/);
+  assert.ok(texts(t).includes('The agent stopped'));
+  assert.strictEqual(runner.store.task(t.id), null);
+  assert.ok(!fs.existsSync(path.join(base, 'runner', 'evil')));
+  assert.ok(!fs.existsSync(path.join(base, 'evil')));
+  assert.ok(!fs.existsSync(path.join(base, 'runner', '.taskpilot', 'mcp')));
+});
+
+// GitHub pull requests: the repo's origin looks like GitHub, pushes go to a local bare repo,
+// and the GitHub API calls are stubbed.
+const github = require('../runner/github');
+async function withGithub(stubs, fn) {
+  const bare = path.join(base, 'remote.git');
+  git(base, 'init', '-q', '--bare', bare);
+  git(repoDir(), 'remote', 'add', 'origin', 'https://github.com/acme/app.git');
+  git(repoDir(), 'config', 'url.' + bare + '.pushInsteadOf', 'https://github.com/acme/app.git');
+  runner.cfg.githubToken = 'test-token';
+  const saved = { getPR: github.getPR, createPR: github.createPR, mergePR: github.mergePR };
+  Object.assign(github, stubs);
+  try { await fn(); } finally { Object.assign(github, saved); }
+}
+const prOf = (n, ref, repo) => ({ number: n, url: 'https://github.com/acme/app/pull/' + n, head: { ref, repo: repo || 'acme/app' }, base: { ref: 'main' } });
+
+test('a PR number from the hub is checked before finish relies on it', async () => {
+  writeScript([init, { write: { file: 'p.txt', text: 'p\n' } }, result('ok'), { exit: 0 }]);
+  const looked = [], merged = [];
+  await withGithub({
+    getPR: async (slug, n) => { looked.push(n); return prOf(n, 'someone-else'); },
+    createPR: async () => ({ number: 7, url: 'https://github.com/acme/app/pull/7' }),
+    mergePR: async (slug, n) => { merged.push([slug, n]); }
+  }, async () => {
+    const t = hubTask('Use PR', { worktrees: [{ repoRoot: repoDir(), path: path.join(base, 'runner', '.taskpilot', 'worktrees', 'T-1', 'app'), prNumber: 99, prUrl: 'x', merged: false }] });
+    await until(() => t.status === 'review' || t.status === 'failed');
+    assert.strictEqual(t.status, 'review', t.error);
+    assert.deepStrictEqual(looked, [99]);
+    assert.strictEqual(t.worktrees[0].prNumber, 7);
+    assert.ok(texts(t).includes('Pull request #99 in acme/app is not the pull request of this task, so it is ignored'), texts(t).join(' | '));
+    assert.ok(texts(t).includes('Opened pull request #7 in acme/app'));
+    assert.strictEqual(git(path.join(base, 'remote.git'), 'rev-parse', 'taskpilot/t-1-use-pr'), git(repoDir(), 'rev-parse', 'taskpilot/t-1-use-pr'));
+
+    assert.strictEqual((await action(t, 'approve')).status, 200);
+    await until(() => t.status === 'done');
+    assert.deepStrictEqual(merged, [['acme/app', 7]]); // created here, so no second lookup
+    assert.deepStrictEqual(looked, [99]);
+  });
+});
+
+test('approve refuses to merge a PR that is not the task\'s, and merges one that is', async () => {
+  writeScript([init, { write: { file: 'q.txt', text: 'q\n' } }, result('ok'), { exit: 0 }]);
+  const looked = [], merged = [];
+  let t;
+  await withGithub({
+    getPR: async (slug, n) => { looked.push(n); return n === 43 ? prOf(n, t.branch) : prOf(n, t.branch, 'mallory/app'); },
+    createPR: async () => ({ number: 7, url: 'u' }),
+    mergePR: async (slug, n) => { merged.push([slug, n]); }
+  }, async () => {
+    t = await newTask('Merge me');
+    await until(() => t.status === 'review');
+    const local = runner.store.task(t.id);
+    local.worktrees[0].prNumber = 42; // e.g. a number that was not created by this process
+    assert.strictEqual((await action(t, 'approve')).status, 200);
+    await until(() => texts(t).includes('Could not merge'));
+    assert.deepStrictEqual(merged, []);
+    assert.deepStrictEqual(looked, [42]);
+    assert.strictEqual(local.status, 'review');
+    assert.ok(texts(t).includes('Pull request #42 in acme/app is not the pull request of this task, so it is ignored'));
+
+    local.worktrees[0].prNumber = 43;
+    assert.strictEqual((await action(t, 'approve')).status, 200);
+    await until(() => t.status === 'done');
+    assert.deepStrictEqual(merged, [['acme/app', 43]]);
+    assert.deepStrictEqual(looked, [42, 43]);
+  });
 });

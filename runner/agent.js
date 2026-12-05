@@ -18,6 +18,10 @@ const NUDGE_MESSAGE =
   'You have not reported any progress for a while. If a command is hanging, stop waiting on it and try another way. ' +
   'Say in one sentence what you were doing, then continue the task.';
 const KILL_WAIT_MS = 10000;
+// Task keys come from the hub ('T-' + number) and are used in file paths, so nothing else is accepted.
+const KEY_RE = /^T-\d+$/;
+const validKey = (k) => typeof k === 'string' && KEY_RE.test(k);
+const badKeyMessage = (k) => 'The hub sent an invalid task key (' + JSON.stringify(String(k)).slice(0, 60) + '), so this device will not run it';
 // Where the single-process Taskpilot kept worktrees; tasks migrated from it still use them.
 const LEGACY_WORKTREES = path.join(__dirname, '..', '.taskpilot', 'worktrees');
 
@@ -66,6 +70,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
   // ---------- workspace ----------
 
   async function prepare(t) {
+    if (!validKey(t.key)) throw new Error(badKeyMessage(t.key));
     const folders = (t.folderIds || []).map((id) => store.folder(id)).filter(Boolean);
     if (!folders.length) throw new Error('This task has no folders. Connect a folder to the board first.');
 
@@ -85,17 +90,16 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
     // Branch and worktrees may come from the hub: keep them only when they are ours.
     const defaults = Array.from(repos.values()).map((r) => r.info.defaultBranch);
     if (!validBranch(t.branch, defaults)) t.branch = 'taskpilot/' + t.key.toLowerCase() + '-' + slugify(t.title);
-    t.worktrees = (t.worktrees || []).filter((w) => ownWorktreePath(w.path) && w.repoRoot && Array.from(repos.keys()).some((root) => samePath(real(w.repoRoot), root)));
+    // Of a recorded entry only the path and the PR state are kept; the rest is rebuilt below.
+    // A PR number is checked against GitHub before it is used (see trustPR).
+    t.worktrees = (t.worktrees || [])
+      .filter((w) => w && ownWorktreePath(w.path, t.key) && w.repoRoot && Array.from(repos.keys()).some((root) => samePath(real(w.repoRoot), root)))
+      .map((w) => pick(w, ['repoRoot', 'path', 'prNumber', 'prUrl', 'merged', 'committed', 'pushed', 'compareUrl', 'error']));
     for (const [repoRoot, r] of repos) {
       let wt = t.worktrees.find((w) => samePath(real(w.repoRoot), repoRoot));
       if (!wt) {
-        wt = {
-          repoRoot,
-          path: path.join(TP_DIR, 'worktrees', t.key, slugify(path.basename(repoRoot))),
-          slug: r.info.slug,
-          base: r.info.defaultBranch,
-          label: r.info.slug || path.basename(repoRoot)
-        };
+        wt = { path: path.join(TP_DIR, 'worktrees', t.key, slugify(path.basename(repoRoot))) };
+        if (!ownWorktreePath(wt.path, t.key)) throw new Error('Could not place the working copy for ' + t.key);
         t.worktrees.push(wt);
       }
       Object.assign(wt, { repoRoot, slug: r.info.slug, base: r.info.defaultBranch, label: r.info.slug || path.basename(repoRoot) });
@@ -114,10 +118,40 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
   }
   function samePath(a, b) { return folderRules.isUnder(a, b) && folderRules.isUnder(b, a); }
 
-  // Worktrees live in this runner's .taskpilot/worktrees, or in the old single-process install's.
-  function ownWorktreePath(p) {
-    if (typeof p !== 'string' || !p) return false;
-    return [path.join(TP_DIR, 'worktrees'), legacyWorktrees].some((dir) => {
+  // PR numbers this runner created or checked in this process. Any other number (from the hub,
+  // or from before a restart) is checked against GitHub before it is merged or relied on.
+  const ownPRs = new Set();
+  const prKey = (t, wt) => t.id + ' ' + t.branch + ' ' + String(wt.slug).toLowerCase() + '#' + wt.prNumber;
+
+  // True when wt.prNumber is this task's PR: head is t.branch in wt.slug, base is wt.base.
+  // Otherwise the number is dropped (with an Error entry) and false is returned.
+  async function trustPR(t, wt) {
+    if (ownPRs.has(prKey(t, wt))) return true;
+    let pr = null, why = '';
+    try { pr = await github.getPR(wt.slug, wt.prNumber); } catch (e) { why = e.message; }
+    if (pr && pr.head.ref === t.branch && String(pr.head.repo).toLowerCase() === String(wt.slug).toLowerCase() && pr.base.ref === wt.base) {
+      ownPRs.add(prKey(t, wt));
+      return true;
+    }
+    store.log(t, 'Error', 'Pull request #' + wt.prNumber + ' in ' + wt.slug + ' is not the pull request of this task, so it is ignored',
+      { mono: why || (pr ? pr.head.repo + ':' + pr.head.ref + ' → ' + pr.base.ref : '') });
+    delete wt.prNumber;
+    delete wt.prUrl;
+    delete wt.merged;
+    return false;
+  }
+
+  function pick(o, keys) {
+    const out = {};
+    for (const k of keys) if (o[k] !== undefined) out[k] = o[k];
+    return out;
+  }
+
+  // A task's worktrees live in <worktrees>/<task key>/, in this runner's .taskpilot or the old
+  // single-process install's, so one task cannot be pointed at another task's checkout.
+  function ownWorktreePath(p, key) {
+    if (typeof p !== 'string' || !p || !validKey(key)) return false;
+    return [path.join(TP_DIR, 'worktrees', key), path.join(legacyWorktrees, key)].some((dir) => {
       const inside = (x) => folderRules.isUnder(x, dir) || folderRules.isUnder(x, real(dir));
       return inside(path.resolve(p)) && inside(real(p)) && !samePath(path.resolve(p), dir);
     });
@@ -458,10 +492,11 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
         wt.pushed = true;
         store.log(t, 'PR', 'Pushed the branch to ' + wt.slug, { mono: t.branch });
         if (github.token()) {
-          if (!wt.prNumber) {
+          if (!wt.prNumber || !(await trustPR(t, wt))) {
             const pr = await github.createPR(wt.slug, t.branch, wt.base, t.key + ': ' + t.title, body);
             wt.prNumber = pr.number;
             wt.prUrl = pr.url;
+            ownPRs.add(prKey(t, wt));
             store.log(t, 'PR', 'Opened pull request #' + pr.number + ' in ' + wt.slug, { mono: pr.url });
           }
         } else {
@@ -509,9 +544,10 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
   async function cleanup(t) {
     for (const wt of t.worktrees || []) {
       // Only ever remove our own worktrees of allowed repos (records may predate prepare's checks).
-      if (!ownWorktreePath(wt.path) || !wt.repoRoot || !folderRules.allowed(cfg, workspace, wt.repoRoot)) continue;
+      if (!ownWorktreePath(wt.path, t.key) || !wt.repoRoot || !folderRules.allowed(cfg, workspace, wt.repoRoot)) continue;
       try { await git.removeWorktree(wt.repoRoot, wt.path); } catch (e) { console.error('[runner] could not remove worktree', wt.path, e.message); }
     }
+    if (!validKey(t.key)) return;
     // Drop the task's now-empty worktree folder and its MCP config.
     try { fs.rmdirSync(path.join(TP_DIR, 'worktrees', t.key)); } catch (e) { /* not empty or missing */ }
     try { fs.unlinkSync(path.join(TP_DIR, 'mcp', t.key + '.json')); } catch (e) { /* missing */ }
@@ -550,6 +586,11 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
     let merged = 0;
     for (const wt of t.worktrees || []) {
       if (wt.prNumber && !wt.merged && github.token()) {
+        const n = wt.prNumber;
+        if (!(await trustPR(t, wt))) {
+          errors.push(wt.label + ': pull request #' + n + ' is not the pull request of this task, so it was not merged');
+          continue;
+        }
         try {
           await github.mergePR(wt.slug, wt.prNumber);
           wt.merged = true;
@@ -656,4 +697,4 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
   };
 }
 
-module.exports = { create, DEFAULT_TOOLS, BLOCKED_TOOLS };
+module.exports = { create, validKey, badKeyMessage, DEFAULT_TOOLS, BLOCKED_TOOLS };

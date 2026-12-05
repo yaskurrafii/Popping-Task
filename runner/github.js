@@ -47,8 +47,18 @@ async function createPR(slug, head, base, title, body) {
   }
 }
 
+// {number, url, head: {ref, repo}, base: {ref}} where head.repo is "owner/repo" (or '' if the fork is gone).
+async function getPR(slug, number) {
+  const pr = await call('GET', '/repos/' + slug + '/pulls/' + Number(number));
+  return {
+    number: pr.number, url: pr.html_url,
+    head: { ref: pr.head && pr.head.ref, repo: (pr.head && pr.head.repo && pr.head.repo.full_name) || '' },
+    base: { ref: pr.base && pr.base.ref }
+  };
+}
+
 function mergePR(slug, number) {
   return call('PUT', '/repos/' + slug + '/pulls/' + number + '/merge', { merge_method: 'squash' });
 }
 
-module.exports = { configure, token, createPR, mergePR };
+module.exports = { configure, token, createPR, getPR, mergePR };

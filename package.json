@@ -5,7 +5,10 @@
   "description": "Task board where you drop tasks and Claude Code (claude -p) does them in your git repos.",
   "license": "MIT",
   "scripts": {
-    "start": "node server/index.js"
+    "start": "node server/index.js",
+    "hub": "node server/index.js",
+    "runner": "node runner/index.js",
+    "test": "node --test test/"
   },
   "engines": {
     "node": ">=20"

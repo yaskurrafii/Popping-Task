@@ -5,14 +5,14 @@ const fs = require('fs');
 const path = require('path');
 
 const ROOT = path.join(__dirname, '..');
-loadEnv(path.join(ROOT, '.env'));
+if (require.main === module) loadEnv(path.join(ROOT, '.env'));
 
 const store = require('./store');
 const git = require('./git');
 const runner = require('./runner');
 
-const PORT = parseInt(process.env.PORT || '4321', 10);
-const HOST = process.env.HOST || '127.0.0.1';
+const { createAuth } = require('./auth');
+
 const WEB = path.join(ROOT, 'web');
 const WORKSPACE = path.join(ROOT, 'workspace');
 const MIME = {
@@ -339,42 +339,98 @@ function serveStatic(req, res, pathname) {
   return true;
 }
 
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://localhost');
-  try {
-    for (const r of routes) {
-      if (r.method !== req.method) continue;
-      const m = r.pattern.exec(url.pathname);
-      if (!m) continue;
-      const out = await r.handler(req, res, m);
-      if (out !== undefined) sendJson(res, 200, out);
-      return;
-    }
-    if (req.method === 'GET' && serveStatic(req, res, url.pathname)) return;
-    throw new HttpError(404, 'Not found');
-  } catch (e) {
-    const status = e.status || 500;
-    if (status === 500) console.error(e);
-    if (!res.headersSent) sendJson(res, status, { error: e.message || 'Server error' });
-    else res.end();
-  }
-});
-
-store.load();
-runner.setPort(PORT);
-runner.recover();
-store.save();
-
-server.listen(PORT, HOST, () => {
-  console.log('Taskpilot is running at http://localhost:' + PORT);
-  if (!process.env.GITHUB_TOKEN) console.log('No GITHUB_TOKEN set: branches are pushed, pull requests are opened from a link.');
-});
-setInterval(runner.tick, 2000);
-
-function exit() {
-  runner.shutdown();
-  try { store.flush(); } catch (e) { /* ignore */ }
-  process.exit(0);
+function isLoopback(host) {
+  return host === 'localhost' || host === '::1' || host === '[::1]' || /^127\./.test(host);
 }
-process.on('SIGINT', exit);
-process.on('SIGTERM', exit);
+
+async function createHub(opts) {
+  opts = opts || {};
+  const dataDir = opts.dataDir;
+  const port = opts.port === undefined ? 0 : opts.port;
+  const host = opts.host || '127.0.0.1';
+  const password = opts.password === undefined ? (process.env.HUB_PASSWORD || '') : (opts.password || '');
+  if (!isLoopback(host) && !password) throw new Error('Set HUB_PASSWORD before listening on ' + host);
+
+  const auth = createAuth(password);
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    try {
+      if (req.method === 'POST' && url.pathname === '/api/login') {
+        return sendJson(res, 200, auth.login(req, res, await readBody(req)));
+      }
+      if (req.method === 'POST' && url.pathname === '/api/logout') {
+        auth.logout(req, res);
+        return sendJson(res, 200, { ok: true });
+      }
+      if (req.method === 'GET' && url.pathname === '/api/me') {
+        return sendJson(res, 200, { authed: auth.check(req), passwordSet: !!password });
+      }
+      if (url.pathname.startsWith('/api/') && !auth.check(req)) throw new HttpError(401, 'Log in first');
+      for (const r of routes) {
+        if (r.method !== req.method) continue;
+        const m = r.pattern.exec(url.pathname);
+        if (!m) continue;
+        const out = await r.handler(req, res, m);
+        if (out !== undefined) sendJson(res, 200, out);
+        return;
+      }
+      if (req.method === 'GET' && serveStatic(req, res, url.pathname)) return;
+      throw new HttpError(404, 'Not found');
+    } catch (e) {
+      const status = e.status || 500;
+      if (status === 500) console.error(e);
+      if (!res.headersSent) sendJson(res, status, { error: e.message || 'Server error' });
+      else res.end();
+    }
+  });
+
+  store.load(dataDir);
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, host, resolve);
+  });
+  const actualPort = server.address().port;
+  runner.setPort(actualPort);
+  runner.recover();
+  store.save();
+
+  const urlHost = host === '0.0.0.0' || host === '::' ? 'localhost' : host;
+  return {
+    url: 'http://' + (urlHost.includes(':') ? '[' + urlHost + ']' : urlHost) + ':' + actualPort,
+    store,
+    async close() {
+      clearTimeout(broadcastTimer);
+      broadcastTimer = null;
+      for (const c of clients) c.end();
+      clients.clear();
+      await new Promise((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      });
+      try { store.flush(); } catch (e) { /* ignore */ }
+    }
+  };
+}
+
+module.exports = { createHub };
+
+if (require.main === module) {
+  const PORT = parseInt(process.env.PORT || '4321', 10);
+  const HOST = process.env.HOST || '127.0.0.1';
+  createHub({ port: PORT, host: HOST }).then(() => {
+    console.log('Taskpilot is running at http://localhost:' + PORT);
+    if (!process.env.GITHUB_TOKEN) console.log('No GITHUB_TOKEN set: branches are pushed, pull requests are opened from a link.');
+    setInterval(runner.tick, 2000);
+    const exit = () => {
+      runner.shutdown();
+      try { store.flush(); } catch (e) { /* ignore */ }
+      process.exit(0);
+    };
+    process.on('SIGINT', exit);
+    process.on('SIGTERM', exit);
+  }).catch((e) => {
+    console.error(e.message);
+    process.exit(1);
+  });
+}

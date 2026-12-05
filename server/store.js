@@ -5,15 +5,18 @@ const path = require('path');
 const crypto = require('crypto');
 const { EventEmitter } = require('events');
 
-const DATA_DIR = path.join(__dirname, '..', 'data');
-const FILE = path.join(DATA_DIR, 'db.json');
+let DATA_DIR = path.join(__dirname, '..', 'data');
+let FILE = path.join(DATA_DIR, 'db.json');
 const MAX_LOG = 500;
 
 const bus = new EventEmitter();
 let db = null;
 let saveTimer = null;
 
-function load() {
+function load(dataDir) {
+  clearTimeout(saveTimer);
+  DATA_DIR = dataDir || path.join(__dirname, '..', 'data');
+  FILE = path.join(DATA_DIR, 'db.json');
   try {
     db = JSON.parse(fs.readFileSync(FILE, 'utf8'));
   } catch (e) {
@@ -28,6 +31,7 @@ function load() {
 }
 
 function flush() {
+  clearTimeout(saveTimer);
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const tmp = FILE + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(db, null, 2));

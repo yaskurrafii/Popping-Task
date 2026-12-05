@@ -20,7 +20,7 @@ You can run the hub and a runner on the same PC, and add a runner on a laptop la
 
 ## Requirements
 
-- Node.js 20 or newer
+- Node.js 20.3 or newer
 - Git
 - [Claude Code](https://docs.claude.com/en/docs/claude-code) installed **and logged in** on every machine that runs a runner. Run `claude` once in a terminal and log in. Check with `claude auth status`.
 
@@ -39,11 +39,17 @@ There are no npm dependencies. Hub settings go in `.env` (copy `.env.example`): 
 
 ## Pair a device
 
+**Pair the PC's runner first.** The first device to pair takes over your existing folders and tasks (see below).
+
 1. Open the hub in your browser, go to **Devices** and click **Add device**. You get a one-time pairing code that expires in 10 minutes.
 2. On the machine you want to add, start the runner (`start-runner.cmd` or `npm run runner`). The first time, it asks for the hub URL (for example `http://localhost:4321`, or the phone address below), the pairing code and a device name.
-3. The runner saves a token in `runner/config.json` (git-ignored) and connects. The device shows as online. Run `node runner/index.js --pair` to pair again.
+3. The runner saves a token in `runner/config.json` (git-ignored) and connects. The device shows as online. Run `node runner/index.js --pair` to pair again: the device keeps its id, so its folders and tasks stay with it (this also brings back a device that was removed by mistake).
 
-If you already used Taskpilot before the hub/runner split, the first device you pair takes over your existing folders and tasks.
+If you already used Taskpilot before the hub/runner split, the first device you pair takes over your existing folders and tasks, so pair the PC first. Its runner keeps using the old worktrees: tasks in review can still be approved, given changes or deleted. The old runner settings in `.env` (`GITHUB_TOKEN`, `MAX_CONCURRENT`, `CLAUDE_BIN`, `CLAUDE_ALLOWED_TOOLS`) are copied into `runner/config.json` when it is first created.
+
+If a device's folders ended up on the wrong device (for example you reinstalled a runner and paired it as a new device), an offline device's row in **Devices** has a **Move to…** menu that hands all its folders and tasks to another device. For a removed device, call the API: `POST /api/devices/<old device id>/move-to` with the JSON body `{"targetDeviceId": "<new device id>"}` (ids are in `GET /api/devices`; send `Content-Type: application/json`). Tasks that were running on the old device stop; **Retry** runs them on the new one.
+
+Only one runner can run per install folder: a second one exits with "Another Taskpilot runner is already running on this device".
 
 ### Runner settings
 
@@ -63,7 +69,7 @@ If you already used Taskpilot before the hub/runner split, the first device you 
 The hub listens on `127.0.0.1` only. [Tailscale](https://tailscale.com) gives your phone a private HTTPS address to it without opening your PC to the internet.
 
 1. Install Tailscale on the PC and on the phone and sign in to the same account.
-2. Set `HUB_PASSWORD` in `.env` and restart the hub.
+2. Set `HUB_PASSWORD` in `.env` and restart the hub. Do this **before** `tailscale serve`: without a password the hub answers only requests addressed to `localhost`, and refuses requests that come through Tailscale.
 3. On the PC run `tailscale serve --bg 4321`.
 4. On the phone open `https://<pc>.<tailnet>.ts.net` and log in.
 5. Use the browser's **Add to Home Screen** to install it as an app.
@@ -98,7 +104,7 @@ To bring everything back after a power cut, also set the PC's BIOS/UEFI option *
    The agent may only change files in the task's folders. It cannot commit, push, or switch branches itself.
 3. Every tool call (read, edit, command, plan update) becomes a line in the activity log.
 4. When the agent is done, Taskpilot commits, pushes, and opens a PR, and the task moves to **Needs your review**.
-5. Review the PR. Then click **Approve**: if the device has a `githubToken` in `runner/config.json`, the runner merges the pull request, otherwise the task is just marked done. To send the agent back to work on the same branch, write in **Ask for changes** and click **Send to agent**.
+5. Review the PR. Then click **Approve**: if the device has a `githubToken` in `runner/config.json`, the runner merges the pull request. Otherwise the task is marked done, and the log and the pull request link remind you to merge it on GitHub yourself. To send the agent back to work on the same branch, write in **Ask for changes** and click **Send to agent**.
 
 ## Project layout
 
@@ -112,4 +118,6 @@ web/      Frontend: index.html, app.css, app.js (served by the hub)
 
 - The agent runs on your machine with your Claude Code login, and may run shell commands (`Bash`) inside the task worktree. Only give it repos you are fine with an agent changing. To limit this, set `allowedTools` in `runner/config.json`.
 - The hub listens on `127.0.0.1` only unless you set `HOST`, which then requires `HUB_PASSWORD`.
+- **Anyone with the hub password can make agents run commands on every paired device.** Treat it like the password of those machines, and use a long one.
+- Without a password, the hub answers only requests addressed to `localhost` (other web pages cannot reach it through your browser), and every change must be sent as JSON.
 - The hub stores data in `data/db.json`. Each runner keeps its state in `runner/data/`, cloned repos in `runner/workspace/` and worktrees in `runner/.taskpilot/`. All are git-ignored.

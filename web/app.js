@@ -85,6 +85,9 @@ function ago(at) {
   if (x < 86400) return Math.floor(x / 3600) + ' h ago';
   return Math.floor(x / 86400) + ' d ago';
 }
+// A number from task data, or the fallback (the hub checks these, the UI does not rely on it).
+function num(v, fallback) { const n = Number(v); return Number.isFinite(n) ? n : fallback; }
+function pct(t) { return Math.max(0, Math.min(100, num(t.progress, 0) || 5)); }
 function dur(x) {
   if (x < 60) return x + 's';
   if (x < 3600) return Math.floor(x / 60) + ' min';
@@ -322,7 +325,7 @@ function card(t) {
     box = '<span class="mini live-box"><span class="mini-head"><span class="mini-title green-c"><span class="dot live" style="width:7px;height:7px;background:#23894A"></span>' +
       (h === 'starting' ? 'Starting…' : 'Live · step ' + t.log.length) + '</span><span class="small">' + ago(t.lastActivityAt) + '</span></span>' +
       (last ? '<span class="mini-text">' + esc(last.text) + '</span>' + (last.mono ? '<span class="mini-mono">' + esc(last.mono) + '</span>' : '') : '') +
-      '<span class="bar"><span style="width:' + (t.progress || 5) + '%"></span></span></span>';
+      '<span class="bar"><span style="width:' + pct(t) + '%"></span></span></span>';
   } else if (h === 'stuck') {
     box = '<span class="mini stuck-box"><span class="mini-title orange-c">' + ICON.warn + 'No activity for ' + dur(secs(t.lastActivityAt)) + '</span>' +
       (last ? '<span class="mini-text">Last step: ' + esc(last.text) + '</span>' : '') + '</span>';
@@ -456,7 +459,7 @@ function renderTaskModal() {
     $('#tm-q-text').textContent = q.text;
     $('#tm-q-why').textContent = q.why || '';
     $('#tm-q-why').hidden = !q.why;
-    const optsHtml = (q.options || []).map((o, i) => '<button type="button" class="q-option" data-action="answer-option" data-i="' + i + '"><span class="ask-c">' + ICON.arrow + '</span>' + esc(o) + '</button>').join('');
+    const optsHtml = (Array.isArray(q.options) ? q.options : []).map((o, i) => '<button type="button" class="q-option" data-action="answer-option" data-i="' + i + '"><span class="ask-c">' + ICON.arrow + '</span>' + esc(o) + '</button>').join('');
     if ($('#tm-q-options').dataset.qid !== q.id) {
       $('#tm-q-options').innerHTML = optsHtml;
       $('#tm-q-options').dataset.qid = q.id;
@@ -471,7 +474,7 @@ function renderTaskModal() {
     box = '<div class="box live-b"><div class="box-head"><span class="box-title green-c"><span class="dot live" style="width:9px;height:9px;background:#23894A"></span>' +
       (h === 'starting' ? 'Agent is starting' : 'Agent is active') + '</span><span class="small">Last update ' + ago(t.lastActivityAt) + ' · running ' + runFor + '</span></div>' +
       (last ? '<div><div class="now-label">Right now</div><div class="now-text">' + esc(last.text) + '</div>' + (last.mono ? '<div class="mono">' + esc(last.mono) + '</div>' : '') + '</div>' : '') +
-      '<div class="progress-row"><span class="bar"><span style="width:' + (t.progress || 5) + '%"></span></span><span class="small green-c" style="font-weight:600">' + (t.progress || 5) + '%</span></div></div>';
+      '<div class="progress-row"><span class="bar"><span style="width:' + pct(t) + '%"></span></span><span class="small green-c" style="font-weight:600">' + pct(t) + '%</span></div></div>';
   } else if (h === 'stuck') {
     box = '<div class="box stuck-b"><span class="box-title orange-c">' + ICON.warn + 'May be stuck: no activity for ' + dur(secs(t.lastActivityAt)) + '</span>' +
       '<p>The last thing the agent did was <strong>' + esc(last ? last.text : 'start') + '</strong>. It has not reported anything since.</p>' +
@@ -483,13 +486,14 @@ function renderTaskModal() {
   } else if (h === 'paused') {
     const lim = !t.pause || t.pause.kind === 'limit';
     box = '<div class="box pause-b"><span class="box-title amber-c">' + ICON.warn + (lim ? 'Paused: usage limit' : 'Paused') + '</span><p>' + esc(pauseText(t)) + '</p>' +
-      (lim ? '<div class="chip-row"><button type="button" class="btn-dark" data-action="task-resume" data-id="' + t.id + '"' + lk + '>Resume now</button>' +
-        '<button type="button" class="btn-light" data-action="task-requeue" data-id="' + t.id + '"' + lk + '>Move back to queue</button></div>' : '') + '</div>';
+      '<div class="chip-row">' + (lim ? '<button type="button" class="btn-dark" data-action="task-resume" data-id="' + t.id + '"' + lk + '>Resume now</button>' : '') +
+        '<button type="button" class="btn-light" data-action="task-requeue" data-id="' + t.id + '"' + lk + '>Move back to queue</button></div></div>';
   } else if (h === 'failed') {
     box = '<div class="box fail-b"><span class="box-title red-c">' + ICON.warn + 'The agent stopped</span><p class="mono">' + esc(t.error || '') + '</p>' +
       '<div class="chip-row"><button type="button" class="btn-dark" data-action="task-retry" data-id="' + t.id + '"' + lk + '>Retry</button></div></div>';
   } else if (h === 'queue') {
-    box = '<div class="box"><p>' + (t.hold ? 'On hold. ' : 'Waiting for a free agent slot (' + S.config.maxConcurrent + ' at a time). ') + 'Activity shows up here as soon as Claude Code picks this task up.</p>' +
+    const slots = num((device(t.deviceId) || {}).maxConcurrent, 0);
+    box = '<div class="box"><p>' + (t.hold ? 'On hold. ' : 'Waiting for a free agent slot' + (slots ? ' (' + slots + ' at a time on ' + esc(device(t.deviceId).name) + ')' : '') + '. ') + 'Activity shows up here as soon as Claude Code picks this task up.</p>' +
       '<div class="chip-row"><button type="button" class="btn-dark" data-action="task-start" data-id="' + t.id + '"' + lk + '>Start now</button></div></div>';
   } else if (h === 'review' || h === 'done') {
     const rows = (t.worktrees || []).map((w) => {
@@ -525,8 +529,8 @@ function renderTaskModal() {
   for (const e of t.log || []) {
     if (e.kind === 'Edit' && e.mono && e.add != null) {
       const f = files[e.mono] || (files[e.mono] = { add: 0, del: 0 });
-      f.add += e.add || 0;
-      f.del += e.del || 0;
+      f.add += num(e.add, 0);
+      f.del += num(e.del, 0);
     }
   }
   const paths = Object.keys(files);
@@ -544,11 +548,12 @@ function renderTaskModal() {
       '<div class="ev-top"><span class="kind" style="background:' + k[0] + ';color:' + k[1] + '">' + esc(e.kind) + '</span><span class="ev-time">' + ago(e.at) + '</span></div>' +
       '<span class="ev-text">' + esc(e.text) + '</span>' +
       (e.mono ? '<span class="ev-mono">' + linkify(e.mono) + '</span>' : '') +
-      (e.add != null ? '<span><span class="diff-add">+' + e.add + '</span> <span class="diff-del">−' + (e.del || 0) + '</span></span>' : '') +
+      (e.add != null ? '<span><span class="diff-add">+' + num(e.add, 0) + '</span> <span class="diff-del">−' + num(e.del, 0) + '</span></span>' : '') +
       '</div></li>';
   }).join('');
 
-  $('#tm-foot-info').textContent = 'Created ' + ago(t.createdAt) + (t.costUsd ? ' · API cost so far $' + t.costUsd.toFixed(2) : '');
+  const cost = num(t.costUsd, 0);
+  $('#tm-foot-info').textContent = 'Created ' + ago(t.createdAt) + (cost ? ' · API cost so far $' + cost.toFixed(2) : '');
 }
 
 function linkify(s) {
@@ -615,6 +620,7 @@ function renderDevices() {
       '<div class="device-info"><b>' + esc(d.name) + '</b><span class="small muted">' + (d.online ? 'Online' : esc(offlineText(d))) +
       ' · ' + d.running + ' running' + (d.claudeOk === false ? ' · Claude is not available on this device' : '') + '</span>' +
       (lim ? '<span class="small amber-c">Claude limit reached' + (limitTime(d) ? ', resumes ' + limitTime(d) : ', checking again soon') + '</span>' : '') + '</div>' +
+      moveSelect(d, list) +
       '<button type="button" class="btn-text danger" data-action="remove-device" data-id="' + esc(d.id) + '" aria-label="Remove ' + esc(d.name) + '">Remove</button></div>';
   }).join('') : '<p class="muted" style="margin:0">No devices yet. Add one to start running tasks.</p>');
   if (ui.pair && (S.devices || []).some((d) => !ui.pairIds.has(d.id))) ui.pair = null; // the device paired: done
@@ -624,6 +630,15 @@ function renderDevices() {
     $('#pair-count').textContent = pairCountdown();
   }
   $('#add-device-btn').textContent = ui.pair ? 'New code' : 'Add device';
+}
+
+// An offline device can hand its folders and tasks to another device (e.g. after a reinstall paired
+// as a new device). Removed devices do it with POST /api/devices/<id>/move-to.
+function moveSelect(d, list) {
+  const others = list.filter((x) => x.id !== d.id);
+  if (d.online || !others.length) return '';
+  return '<select class="move-select" data-move-from="' + esc(d.id) + '" aria-label="Move the folders and tasks of ' + esc(d.name) + ' to another device">' +
+    '<option value="">Move to…</option>' + others.map((x) => '<option value="' + esc(x.id) + '">' + esc(x.name) + '</option>').join('') + '</select>';
 }
 
 function openDevices() {
@@ -740,7 +755,8 @@ const actions = {
   'answer-option': (el) => {
     const t = task(ui.openTask);
     if (!t || !t.question) return;
-    const text = t.question.options[Number(el.dataset.i)];
+    const text = String((Array.isArray(t.question.options) ? t.question.options : [])[Number(el.dataset.i)] || '');
+    if (!text) return;
     run(() => api('POST', '/api/tasks/' + t.id + '/answer', { text }), $('#tm-error'));
   },
   'send-changes': () => {
@@ -802,6 +818,15 @@ document.addEventListener('submit', async (e) => {
 });
 
 $('#board-name-input').addEventListener('input', updateBoardHint);
+$('#device-list').addEventListener('change', (e) => {
+  const sel = e.target.closest('select[data-move-from]');
+  if (!sel || !sel.value) return;
+  const from = device(sel.dataset.moveFrom);
+  const to = device(sel.value);
+  sel.value = '';
+  if (!from || !to || !confirm('Move every folder and task of ' + from.name + ' to ' + to.name + '? Tasks running on ' + from.name + ' stop; Retry runs them on ' + to.name + '.')) return;
+  run(() => api('POST', '/api/devices/' + encodeURIComponent(from.id) + '/move-to', { targetDeviceId: to.id }), $('#devices-error'));
+});
 // Invalidate the setHtml cache so the next render rewrites the select from ui.* again.
 $('#folder-device').addEventListener('change', (e) => { ui.folderDevice = e.target.value; e.target._html = null; renderMain(); });
 $('#modal-folder-device').addEventListener('change', (e) => { ui.modalDevice = e.target.value; e.target._html = null; renderBoardModal(); });

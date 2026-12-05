@@ -37,6 +37,24 @@ On Windows you can also double-click `start-hub.cmd` and `start-runner.cmd`. Use
 
 There are no npm dependencies. Hub settings go in `.env` (copy `.env.example`): `PORT` (default 4321), `HOST` (default `127.0.0.1`), `HUB_PASSWORD` (required if `HOST` is anything else, and recommended for phone access) and `STUCK_AFTER_SEC` (seconds without activity before a task is flagged as stuck, default 180).
 
+## Run the hub with Docker
+
+The hub can also run in Docker as two containers: `api` (the hub, Node) and `web` (nginx serving the UI and forwarding `/api` and `/runner` to `api`). Runners stay outside Docker, because they work in your repos with your `claude` and git logins.
+
+1. Install [Docker Desktop](https://www.docker.com/products/docker-desktop/) and turn on **Start Docker Desktop when you sign in**.
+2. Create `.env` in the project folder (copy `.env.example`) and set `HUB_PASSWORD`. It is required here: inside Docker the hub listens on all interfaces.
+3. Start it:
+
+```powershell
+docker compose up -d --build
+```
+
+Open http://localhost:4321 and log in. The port is bound to `127.0.0.1` only; phones and other devices reach it through `tailscale serve --bg 4321` as below. Runners on this PC use `http://localhost:4321` as their hub URL.
+
+- `docker compose logs -f api` follows the hub log. `docker compose down` stops it; boards and tasks stay in the `taskpilot-data` volume. After `git pull`, run `docker compose up -d --build` again.
+- Both containers restart by themselves (`restart: unless-stopped`), so after a power cut they come back when Docker Desktop starts, which is when you log in to Windows. With Docker you don't need `install-autostart.ps1 -Role hub`; keep `-Role runner`.
+- Data from an earlier native hub (`data/db.json`) is not copied in automatically. To move it: `docker compose cp data/db.json api:/app/data/db.json`, then `docker compose restart api`.
+
 ## Pair a device
 
 **Pair the PC's runner first.** The first device to pair takes over your existing folders and tasks (see below).

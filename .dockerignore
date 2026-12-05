@@ -1,0 +1,13 @@
+.git
+.claude
+.superpowers
+.taskpilot
+.env
+data
+workspace
+node_modules
+runner
+test
+docs
+scripts
+*.cmd

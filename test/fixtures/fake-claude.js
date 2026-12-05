@@ -11,7 +11,9 @@
 //   {exit: code}                exit
 //   {fail: text}                print text to stderr and exit 99 (a script that must not run)
 // Other env: FAKE_CLAUDE_ARGV_LOG appends each invocation's argv (one JSON array per line);
-// `claude auth status` prints FAKE_CLAUDE_AUTH (default {"loggedIn": true}).
+// `claude auth status` prints FAKE_CLAUDE_AUTH (default {"loggedIn": true});
+// FAKE_CLAUDE_STDIN_LOG appends each prompt read from stdin (one JSON string per line);
+// the cheap check (`-p "Reply with OK"`) follows the inline JSON script in FAKE_CLAUDE_CHECK when set.
 const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
@@ -58,8 +60,11 @@ async function main() {
     process.stdout.write((process.env.FAKE_CLAUDE_AUTH || '{"loggedIn": true}') + '\n');
     return;
   }
-  await readStdin();
-  const script = JSON.parse(fs.readFileSync(process.env.FAKE_CLAUDE_SCRIPT, 'utf8'));
+  const prompt = await readStdin();
+  if (process.env.FAKE_CLAUDE_STDIN_LOG) fs.appendFileSync(process.env.FAKE_CLAUDE_STDIN_LOG, JSON.stringify(prompt) + '\n');
+  const script = argv.includes('Reply with OK') && process.env.FAKE_CLAUDE_CHECK
+    ? JSON.parse(process.env.FAKE_CLAUDE_CHECK)
+    : JSON.parse(fs.readFileSync(process.env.FAKE_CLAUDE_SCRIPT, 'utf8'));
   for (const step of script) {
     if (step.line) process.stdout.write(fill(JSON.stringify(step.line)) + '\n');
     else if (step.sleep) await new Promise((r) => setTimeout(r, step.sleep));

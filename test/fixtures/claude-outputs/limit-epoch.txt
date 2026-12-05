@@ -1,0 +1,11 @@
+# Written by hand, not captured: no account here was at its usage limit when the samples were made.
+# Format: Claude Code 1.x ends a `claude -p --output-format stream-json` run that hits the
+# subscription limit with the text "Claude AI usage limit reached|<reset time in epoch seconds>"
+# as a synthetic assistant message and as the result, with is_error true, and exits with code 1.
+# The line shapes follow network-refused.txt (real output). 1796457600 = 2026-12-05 08:00 UTC.
+--- stdout ---
+{"type":"assistant","message":{"id":"msg_limit_1","model":"<synthetic>","role":"assistant","stop_reason":"stop_sequence","type":"message","content":[{"type":"text","text":"Claude AI usage limit reached|1796457600"}]},"parent_tool_use_id":null,"session_id":"s-limit-1","error":"rate_limit","is_api_error_message":true}
+{"type":"result","subtype":"success","is_error":true,"duration_ms":2100,"duration_api_ms":0,"num_turns":1,"result":"Claude AI usage limit reached|1796457600","stop_reason":"stop_sequence","session_id":"s-limit-1","total_cost_usd":0}
+--- stderr ---
+--- exit code ---
+1

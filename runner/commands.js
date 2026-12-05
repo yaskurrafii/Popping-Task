@@ -9,7 +9,7 @@ const { validKey, badKeyMessage } = require('./agent');
 
 const KEEP_HANDLED = 500;
 
-function create({ cfg, store, agent, outbox, dataDir, workspace }) {
+function create({ cfg, store, agent, outbox, dataDir, workspace, pauser = null }) {
   const file = path.join(dataDir, 'handled.json');
   let handled = [];
   try { handled = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { /* first run */ }
@@ -44,6 +44,11 @@ function create({ cfg, store, agent, outbox, dataDir, workspace }) {
         outbox.push({ type: 'task.log', taskId: id, entry: { kind: 'Error', text: 'The agent stopped', mono: error } });
         return;
       }
+      // Claude's usage limit is reached on this device: hand the task back to the hub's queue.
+      if (pauser && pauser.limited()) {
+        outbox.push({ type: 'task.update', taskId: id, patch: { status: 'queue' } });
+        return;
+      }
       const t = store.upsert(Object.assign({}, p, { id }));
       await agent.start(t);
     },
@@ -65,10 +70,11 @@ function create({ cfg, store, agent, outbox, dataDir, workspace }) {
       await agent.approve(t);
     },
     retry: (cmd) => agent.retry(localTask(cmd)),
-    // Resume a paused task now (pausing arrives with the usage-limit work).
+    // Resume now: run the check (Claude limit or network), then resume at once if it passes.
     resume(cmd) {
       const t = localTask(cmd);
       if (agent.isRunning(t.id)) return;
+      if (pauser) return pauser.resumeNow(t);
       return agent.start(t, { message: 'Continue the task from where you left off.' });
     },
     async delete(cmd) {

@@ -42,16 +42,19 @@ async function pairInteractively(cfg) {
 
 // Wire the runner together. `dir` holds data/ (tasks, outbox, handled ids), workspace/ (cloned
 // repos) and .taskpilot/ (worktrees, MCP configs). Extra options go to hubclient (tests).
-async function startRunner({ cfg, dir = DIR, onRemoved, ...clientOpts }) {
+// clock and netCheck replace the timers and the network check (tests).
+async function startRunner({ cfg, dir = DIR, onRemoved, clock, netCheck, ...clientOpts }) {
   const dataDir = path.join(dir, 'data');
   const workspace = path.join(dir, 'workspace');
   const outbox = outboxLib.create(path.join(dataDir, 'outbox.json'));
   const store = localstore.create(dataDir, outbox);
-  const agent = agentLib.create({ cfg, store, tpDir: path.join(dir, '.taskpilot'), workspace });
+  const agent = agentLib.create({ cfg, store, tpDir: path.join(dir, '.taskpilot'), workspace, clock });
+  const pauser = recovery.createPauser({ store, agent, cfg, outbox, clock, netCheck });
+  agent.setPauser(pauser);
   const asks = await askserver.start(agent);
   agent.setAskServer(asks);
-  await recovery.recover({ store, agent, cfg, outbox, error: clientOpts.error });
-  const commands = commandsLib.create({ cfg, store, agent, outbox, dataDir, workspace });
+  await recovery.recover({ store, agent, cfg, outbox, pauser, error: clientOpts.error });
+  const commands = commandsLib.create({ cfg, store, agent, outbox, dataDir, workspace, pauser });
   const client = hubclient.create(Object.assign({
     cfg,
     outbox,
@@ -59,6 +62,7 @@ async function startRunner({ cfg, dir = DIR, onRemoved, ...clientOpts }) {
     // Removed on the hub: stop the agents but keep their worktrees (hubclient prints the message).
     onRemoved: async () => {
       try {
+        pauser.stop();
         await agent.shutdown();
         await asks.close();
       } finally {
@@ -71,6 +75,7 @@ async function startRunner({ cfg, dir = DIR, onRemoved, ...clientOpts }) {
   return {
     cfg, store, agent, commands, client,
     async stop() {
+      pauser.stop();
       await client.stop();
       await agent.shutdown();
       await asks.close();

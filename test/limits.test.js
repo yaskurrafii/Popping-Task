@@ -1,0 +1,84 @@
+'use strict';
+// Classifying how `claude -p` ended: usage limit (with its reset time), network trouble, or an error.
+const { test } = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const path = require('path');
+const limits = require('../runner/limits');
+
+// A sample file: '#' comment lines, then "--- stdout ---", "--- stderr ---", "--- exit code ---".
+function sample(name) {
+  const text = fs.readFileSync(path.join(__dirname, 'fixtures', 'claude-outputs', name), 'utf8');
+  const parts = {};
+  let cur = null;
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^--- (stdout|stderr|exit code) ---$/.exec(line);
+    if (m) { cur = m[1]; parts[cur] = []; continue; }
+    if (cur) parts[cur].push(line);
+  }
+  const events = parts.stdout.filter((l) => l.trim()).map((l) => JSON.parse(l));
+  return {
+    result: events.filter((e) => e.type === 'result').pop() || null,
+    stderr: parts.stderr.join('\n').trim(),
+    code: Number(parts['exit code'].join('').trim())
+  };
+}
+
+test('network-refused.txt (real capture) → network', () => {
+  assert.deepStrictEqual(limits.classify(sample('network-refused.txt')), { kind: 'network' });
+});
+
+test('limit-epoch.txt → limit with the epoch reset time in ms', () => {
+  assert.deepStrictEqual(limits.classify(sample('limit-epoch.txt')), { kind: 'limit', until: 1796457600 * 1000 });
+});
+
+test('limit-resets.txt → limit resetting at the next 3 pm (local time)', () => {
+  const now = new Date(2026, 11, 5, 16, 0).getTime();
+  assert.deepStrictEqual(limits.classify(sample('limit-resets.txt'), now), { kind: 'limit', until: new Date(2026, 11, 6, 15, 0).getTime() });
+  const morning = new Date(2026, 11, 5, 9, 15).getTime();
+  assert.strictEqual(limits.classify(sample('limit-resets.txt'), morning).until, new Date(2026, 11, 5, 15, 0).getTime());
+});
+
+test('resets 3pm at 16:00 → tomorrow 15:00', () => {
+  const now = Date.UTC(2026, 11, 5, 16, 0);
+  assert.strictEqual(limits.parseReset('5-hour limit reached ∙ resets 3pm', now, 'UTC'), Date.UTC(2026, 11, 6, 15, 0));
+  assert.strictEqual(limits.parseReset('resets 3pm', Date.UTC(2026, 11, 5, 14, 59), 'UTC'), Date.UTC(2026, 11, 5, 15, 0));
+  assert.strictEqual(limits.parseReset('resets 12am', now, 'UTC'), Date.UTC(2026, 11, 6, 0, 0));
+  assert.strictEqual(limits.parseReset('resets 12pm', now, 'UTC'), Date.UTC(2026, 11, 6, 12, 0));
+});
+
+test('resets 3:30pm (Asia/Jakarta)', () => {
+  // 05:00 UTC is 12:00 in Jakarta (UTC+7); 15:30 there is 08:30 UTC. The bracketed zone wins over tz.
+  const now = Date.UTC(2026, 11, 5, 5, 0);
+  assert.strictEqual(limits.parseReset('resets 3:30pm (Asia/Jakarta)', now, 'UTC'), Date.UTC(2026, 11, 5, 8, 30));
+  // read after 15:30 Jakarta → the next day
+  assert.strictEqual(limits.parseReset('resets 3:30pm (Asia/Jakarta)', Date.UTC(2026, 11, 5, 9, 0)), Date.UTC(2026, 11, 6, 8, 30));
+  // an unknown zone falls back to tz
+  assert.strictEqual(limits.parseReset('resets 3:30pm (Mars/Base)', now, 'UTC'), Date.UTC(2026, 11, 5, 15, 30));
+});
+
+test('epoch form', () => {
+  assert.strictEqual(limits.parseReset('Claude AI usage limit reached|1796457600', 0), 1796457600000);
+  assert.deepStrictEqual(limits.classify({ result: null, stderr: 'Claude AI usage limit reached|1796457600', code: 1 }),
+    { kind: 'limit', until: 1796457600000 });
+});
+
+test('limit without a reset time → until null', () => {
+  assert.strictEqual(limits.parseReset('usage limit reached', Date.now()), null);
+  assert.deepStrictEqual(limits.classify({ result: { result: 'API Error: 429 {"type":"error","error":{"type":"rate_limit_error"}}' }, stderr: '', code: 1 }),
+    { kind: 'limit', until: null });
+});
+
+test('server and connection errors → network', () => {
+  for (const text of ['API Error: 503 Service Unavailable', 'API Error: 529 {"type":"overloaded_error"}', 'Error: getaddrinfo ENOTFOUND api.anthropic.com',
+    'read ECONNRESET', 'connect ETIMEDOUT 1.2.3.4:443', 'getaddrinfo EAI_AGAIN api.anthropic.com', 'API Error: Connection error.']) {
+    assert.deepStrictEqual(limits.classify({ result: null, stderr: text, code: 1 }), { kind: 'network' }, text);
+  }
+});
+
+test('unknown error → kind error', () => {
+  assert.deepStrictEqual(limits.classify({ result: { subtype: 'error_max_turns', is_error: true, result: 'Reached max turns' }, stderr: '', code: 1 }), { kind: 'error' });
+  assert.deepStrictEqual(limits.classify({ result: null, stderr: 'TypeError: x is not a function', code: 1 }), { kind: 'error' });
+  // numbers in the result's other fields (token counts) are not read as HTTP statuses
+  assert.deepStrictEqual(limits.classify({ result: { result: 'Broke', usage: { input_tokens: 429, output_tokens: 529 } }, stderr: '', code: 1 }), { kind: 'error' });
+});

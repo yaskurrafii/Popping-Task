@@ -7,6 +7,7 @@ const path = require('path');
 const git = require('./git');
 const github = require('./github');
 const folderRules = require('./folders');
+const limits = require('./limits');
 
 const DEFAULT_TOOLS = ['Read', 'Edit', 'Write', 'MultiEdit', 'Glob', 'Grep', 'LS', 'TodoWrite', 'NotebookEdit', 'Bash', 'mcp__taskpilot__ask_user'];
 // Taskpilot owns commits, pushes and branches, so the agent may not do these.
@@ -49,15 +50,36 @@ function firstPara(s) {
   return p.length > 500 ? p.slice(0, 497) + '…' : p;
 }
 
+const showWait = (ms) => (ms >= 60e3 ? ms / 60e3 + ' min' : ms / 1e3 + ' s');
+
+// Environment for spawning `claude`. When Taskpilot itself was started from inside a Claude Code
+// session, that session's variables are dropped so the agent uses the normal `claude` login.
+function claudeEnv() {
+  const env = Object.assign({}, process.env, { MCP_TOOL_TIMEOUT: '86400000' });
+  if (env.CLAUDECODE) {
+    for (const k of Object.keys(env)) {
+      if (k === 'CLAUDECODE' || k === 'CLAUDE_PID' || k === 'ANTHROPIC_BASE_URL' || /^CLAUDE_AGENT_SDK_/.test(k) ||
+          /^CLAUDE_CODE_(ENTRYPOINT|SESSION_|HOST_|MESSAGING_|CHILD_|SDK_|ACCOUNT_|ORGANIZATION_|USER_EMAIL|DESKTOP_|EMIT_|ENABLE_|DISABLE_|EAGER_|REPORT_|SIMPLE|STARTUP_|TERMINAL_)/.test(k)) {
+        delete env[k];
+      }
+    }
+  }
+  return env;
+}
+
 // cfg: runner config; store: localstore; tpDir: worktrees and MCP configs; workspace: cloned repos.
-function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTREES }) {
+// clock: timers for the push back-off (tests pass a fake one).
+function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTREES, clock = limits.realClock }) {
   const TP_DIR = tpDir;
   const runs = new Map(); // taskId -> run
   const questions = new Map(); // questionId -> { taskId, answered, answer, waiters }
   let askServer = { port: 0, secret: '' };
+  // Pauses tasks on a usage limit or network loss (recovery.createPauser); without one they fail.
+  let pauser = null;
   github.configure(cfg);
 
   function setAskServer(a) { askServer = a; }
+  function setPauser(p) { pauser = p; }
   function allowedTools() {
     const t = cfg.allowedTools;
     if (Array.isArray(t) && t.length) return t;
@@ -66,6 +88,8 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
   }
   function runningIds() { return Array.from(runs.keys()); }
   function isRunning(id) { return runs.has(id); }
+  // Resolves when the task's current run (if any) has ended.
+  function whenExited(id) { return runs.has(id) ? runs.get(id).exited : Promise.resolve(); }
 
   // ---------- workspace ----------
 
@@ -254,6 +278,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
     t.hold = false;
     t.error = null;
     t.question = null;
+    t.pause = null;
     t.startedAt = t.startedAt || Date.now();
     t.progress = t.progress || 5;
     t.lastActivityAt = Date.now();
@@ -286,17 +311,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
     if (t.model && t.model !== 'default') args.push('--model', t.model);
     if (resume) args.push('--resume', t.sessionId);
 
-    const env = Object.assign({}, process.env, { MCP_TOOL_TIMEOUT: '86400000' });
-    // When Taskpilot itself was started from inside a Claude Code session, drop that
-    // session's variables so the agent uses the normal `claude` login.
-    if (env.CLAUDECODE) {
-      for (const k of Object.keys(env)) {
-        if (k === 'CLAUDECODE' || k === 'CLAUDE_PID' || k === 'ANTHROPIC_BASE_URL' || /^CLAUDE_AGENT_SDK_/.test(k) ||
-            /^CLAUDE_CODE_(ENTRYPOINT|SESSION_|HOST_|MESSAGING_|CHILD_|SDK_|ACCOUNT_|ORGANIZATION_|USER_EMAIL|DESKTOP_|EMIT_|ENABLE_|DISABLE_|EAGER_|REPORT_|SIMPLE|STARTUP_|TERMINAL_)/.test(k)) {
-          delete env[k];
-        }
-      }
-    }
+    const env = claudeEnv();
 
     let child;
     try {
@@ -346,10 +361,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
       case 'nudge':
         return start(t, { message: NUDGE_MESSAGE });
       case 'requeue':
-        t.status = 'queue';
-        t.hold = true;
-        store.log(t, 'You', 'You moved the task back to the queue');
-        return;
+        return toQueue(t);
       case 'delete':
       case 'shutdown':
         return;
@@ -359,12 +371,25 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
     }
     const r = run.result;
     if (r && r.subtype === 'success' && !r.is_error) {
+      delete t.reconnect;
       t.summary = r.result || '';
       t.costUsd = (t.costUsd || 0) + (r.total_cost_usd || 0);
       return finish(t);
     }
+    // A usage limit or lost connection pauses the task; anything else stops it.
+    const c = limits.classify({ result: r, stderr: run.stderr, code }, clock.now());
+    if (pauser && c.kind === 'limit') return pauser.limit(t, c.until);
+    if (pauser && c.kind === 'network') return pauser.network(t);
     const why = (r && (r.result || r.subtype)) || lastLine(run.stderr) || 'claude exited with code ' + code;
     fail(t, why);
+  }
+
+  function toQueue(t) {
+    t.status = 'queue';
+    t.hold = true;
+    t.pause = null;
+    delete t.reconnect;
+    store.log(t, 'You', 'You moved the task back to the queue');
   }
 
   function handle(t, run, ev) {
@@ -484,21 +509,38 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
     t.finishing = true;
     store.save();
     try {
-      await finishWork(t);
+      await finishWork(t, run);
     } finally {
       delete t.finishing;
       runs.delete(t.id);
       run.markExited();
-      if (run.stopReason === 'requeue') {
-        t.status = 'queue';
-        t.hold = true;
-        store.log(t, 'You', 'You moved the task back to the queue');
-      }
+      if (run.stopReason === 'requeue') toQueue(t);
       store.save();
     }
   }
 
-  async function finishWork(t) {
+  // Push, retrying network errors with the network back-off (until the give-up time or a stop).
+  async function pushWithRetry(t, wt, run) {
+    const since = clock.now();
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await git.push(wt.path, t.branch);
+      } catch (e) {
+        const wait = limits.backoff(attempt);
+        if (run.stopReason || limits.classify({ stderr: e.message }).kind !== 'network' ||
+            clock.now() + wait - since > limits.GIVE_UP_MS) throw e;
+        store.log(t, 'Error', 'Could not reach ' + wt.slug + ' to push. Trying again in ' + showWait(wait), { mono: e.message });
+        await new Promise((resolve) => {
+          const timer = clock.setTimeout(resolve, wait);
+          run.wake = () => { clock.clearTimeout(timer); resolve(); };
+        });
+        run.wake = null;
+        if (run.stopReason) throw e;
+      }
+    }
+  }
+
+  async function finishWork(t, run) {
     // Never commit anywhere but the task branch (the agent may have switched branches).
     for (const wt of t.worktrees || []) {
       try { await checkWorktree(wt, t.branch); } catch (e) { return fail(t, e.message); }
@@ -521,7 +563,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
           store.log(t, 'Result', wt.label + ' has no GitHub remote, so the commit stays on the local branch', { mono: t.branch });
           continue;
         }
-        await git.push(wt.path, t.branch);
+        await pushWithRetry(t, wt, run);
         wt.pushed = true;
         store.log(t, 'PR', 'Pushed the branch to ' + wt.slug, { mono: t.branch });
         if (github.token()) {
@@ -551,6 +593,8 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
 
   function fail(t, why) {
     t.status = 'failed';
+    t.pause = null;
+    delete t.reconnect;
     t.error = String(why || 'Unknown error').slice(0, 600);
     store.log(t, 'Error', 'The agent stopped', { mono: t.error });
   }
@@ -559,6 +603,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
     const run = runs.get(t.id);
     if (!run) return false;
     run.stopReason = reason;
+    if (run.wake) run.wake(); // a finish waiting to retry a push
     const child = run.child;
     if (child && child.pid) {
       if (process.platform === 'win32') execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {});
@@ -603,9 +648,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
 
   function requeue(t) {
     if (stop(t, 'requeue')) return;
-    t.status = 'queue';
-    t.hold = true;
-    store.log(t, 'You', 'You moved the task back to the queue');
+    toQueue(t);
   }
 
   function requestChanges(t, text) {
@@ -722,10 +765,10 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
   }
 
   return {
-    setAskServer, runningIds, isRunning,
+    setAskServer, setPauser, runningIds, isRunning, whenExited,
     start, retry, nudge, requeue, requestChanges, approve, remove,
     ask, waitAnswer, answer, finish, fail, shutdown
   };
 }
 
-module.exports = { create, validKey, badKeyMessage, DEFAULT_TOOLS, BLOCKED_TOOLS };
+module.exports = { create, claudeEnv, validKey, badKeyMessage, DEFAULT_TOOLS, BLOCKED_TOOLS };

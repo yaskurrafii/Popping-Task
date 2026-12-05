@@ -9,6 +9,9 @@
 //                               and wait for the answer ("{{answer}}" in later entries is replaced by it)
 //   {git: [args]}               run git in the working directory (e.g. an agent switching branches)
 //   {exit: code}                exit
+//   {fail: text}                print text to stderr and exit 99 (a script that must not run)
+// Other env: FAKE_CLAUDE_ARGV_LOG appends each invocation's argv (one JSON array per line);
+// `claude auth status` prints FAKE_CLAUDE_AUTH (default {"loggedIn": true}).
 const fs = require('fs');
 const path = require('path');
 const readline = require('readline');
@@ -50,6 +53,11 @@ async function askUser(args) {
 }
 
 async function main() {
+  if (process.env.FAKE_CLAUDE_ARGV_LOG) fs.appendFileSync(process.env.FAKE_CLAUDE_ARGV_LOG, JSON.stringify(argv) + '\n');
+  if (argv[0] === 'auth' && argv[1] === 'status') {
+    process.stdout.write((process.env.FAKE_CLAUDE_AUTH || '{"loggedIn": true}') + '\n');
+    return;
+  }
   await readStdin();
   const script = JSON.parse(fs.readFileSync(process.env.FAKE_CLAUDE_SCRIPT, 'utf8'));
   for (const step of script) {
@@ -58,6 +66,7 @@ async function main() {
     else if (step.write) fs.writeFileSync(path.resolve(step.write.file), fill(step.write.text));
     else if (step.ask) answer = JSON.stringify(await askUser(step.ask)).slice(1, -1);
     else if (step.git) execFileSync('git', step.git, { stdio: 'ignore', windowsHide: true });
+    else if ('fail' in step) { process.stderr.write(String(step.fail) + '\n'); process.exit(99); }
     else if ('exit' in step) process.exit(step.exit);
   }
 }

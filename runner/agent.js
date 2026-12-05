@@ -472,7 +472,20 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
     }
   }
 
+  // t.finishing is a local marker (it is not a hub field): after a restart, recovery sees it
+  // and runs finish again, without the agent.
   async function finish(t) {
+    t.finishing = true;
+    store.save();
+    try {
+      await finishWork(t);
+    } finally {
+      delete t.finishing;
+      store.save();
+    }
+  }
+
+  async function finishWork(t) {
     // Never commit anywhere but the task branch (the agent may have switched branches).
     for (const wt of t.worktrees || []) {
       try { await checkWorktree(wt, t.branch); } catch (e) { return fail(t, e.message); }
@@ -690,15 +703,6 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
 
   // ---------- lifecycle ----------
 
-  function recover() {
-    for (const t of store.db.tasks) {
-      if (t.status === 'doing') {
-        t.question = null;
-        fail(t, 'Taskpilot was restarted while the agent was working. Click Retry to continue.');
-      }
-    }
-  }
-
   // Stop every agent (process trees killed) and wait for them; worktrees stay on disk.
   function shutdown() {
     return Promise.all(runningIds().map((id) => stopAndWait(store.task(id) || { id }, 'shutdown')));
@@ -707,7 +711,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
   return {
     setAskServer, runningIds, isRunning,
     start, retry, nudge, requeue, requestChanges, approve, remove,
-    ask, waitAnswer, answer, recover, shutdown
+    ask, waitAnswer, answer, finish, fail, shutdown
   };
 }
 

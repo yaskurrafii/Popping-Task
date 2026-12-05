@@ -11,6 +11,7 @@ const localstore = require('./localstore');
 const agentLib = require('./agent');
 const askserver = require('./askserver');
 const commandsLib = require('./commands');
+const recovery = require('./recovery');
 
 const DIR = __dirname;
 
@@ -49,7 +50,7 @@ async function startRunner({ cfg, dir = DIR, onRemoved, ...clientOpts }) {
   const agent = agentLib.create({ cfg, store, tpDir: path.join(dir, '.taskpilot'), workspace });
   const asks = await askserver.start(agent);
   agent.setAskServer(asks);
-  agent.recover();
+  await recovery.recover({ store, agent, cfg, outbox, error: clientOpts.error });
   const commands = commandsLib.create({ cfg, store, agent, outbox, dataDir, workspace });
   const client = hubclient.create(Object.assign({
     cfg,

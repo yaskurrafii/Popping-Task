@@ -146,10 +146,13 @@ test('actions on an online device enqueue a command of the same name and keep th
   online(d);
   let r = await hub.fetchJson('/api/tasks/' + t.id + '/answer', { method: 'POST', cookie, body: { text: 'because' } });
   assert.strictEqual(r.status, 200);
+  const need = { retry: 'failed', nudge: 'doing', requeue: 'doing', approve: 'review', resume: 'paused' };
   for (const a of ['retry', 'nudge', 'requeue', 'approve', 'resume']) {
+    t.status = need[a];
     r = await hub.fetchJson('/api/tasks/' + t.id + '/' + a, { method: 'POST', cookie, body: {} });
     assert.strictEqual(r.status, 200, a);
   }
+  t.status = 'review';
   r = await hub.fetchJson('/api/tasks/' + t.id + '/changes', { method: 'POST', cookie, body: { text: 'more' } });
   assert.strictEqual(r.status, 200);
   assert.deepStrictEqual(cmds(d).map((c) => c.type), ['answer', 'retry', 'nudge', 'requeue', 'approve', 'resume', 'changes']);
@@ -266,4 +269,51 @@ test('a bad event does not block the stream; an invalid status is ignored', asyn
   assert.strictEqual(logged.length, 1);
   assert.strictEqual(t.status, 'queue');
   assert.strictEqual(t.progress, 5);
+});
+
+test('forwarded actions are refused with 400 when the task is in the wrong state', async () => {
+  const d = await pairDevice('Laptop');
+  const { boardId } = setup(d);
+  const t = hub.store.task((await newTask(boardId)).json.task.id);
+  online(d);
+  const post = (a, body) => hub.fetchJson('/api/tasks/' + t.id + '/' + a, { method: 'POST', cookie, body: body || { text: 'x' } });
+  const cases = [
+    ['retry', 'queue', 'Only stopped tasks can be retried'],
+    ['nudge', 'queue', 'The agent is not working on this task'],
+    ['approve', 'queue', 'Only tasks in review can be approved'],
+    ['changes', 'queue', 'Only tasks in review can get change requests'],
+    ['answer', 'queue', 'There is no open question on this task'],
+    ['resume', 'queue', 'This task is not paused'],
+    ['requeue', 'done', 'Finished tasks cannot be requeued'],
+    ['start', 'doing', 'Only queued tasks can be started']
+  ];
+  for (const [a, status, msg] of cases) {
+    t.status = status;
+    const r = await post(a);
+    assert.strictEqual(r.status, 400, a);
+    assert.strictEqual(r.json.error, msg, a);
+  }
+  assert.strictEqual(cmds(d).length, 0);
+  t.status = 'review';
+  assert.strictEqual((await post('approve')).status, 200);
+  assert.strictEqual((await post('changes')).status, 200);
+  t.status = 'failed';
+  assert.strictEqual((await post('retry')).status, 200);
+  t.status = 'doing';
+  assert.strictEqual((await post('nudge')).status, 200);
+  t.status = 'paused';
+  assert.strictEqual((await post('resume')).status, 200);
+  assert.strictEqual((await post('requeue')).status, 200);
+  assert.strictEqual(cmds(d).length, 6);
+});
+
+test('a device limit that has expired no longer blocks dispatch or shows a waiting note', async () => {
+  const d = await pairDevice('Laptop');
+  const { boardId } = setup(d);
+  const t = hub.store.task((await newTask(boardId)).json.task.id);
+  online(d);
+  d.limit = { until: Date.now() - 1000 };
+  assert.strictEqual(scheduler.waitingNote(t, Date.now()), null);
+  scheduler.tick(Date.now());
+  assert.strictEqual(cmds(d).length, 1);
 });

@@ -5,6 +5,8 @@ const devices = require('./devices');
 
 const DISPATCH_RETRY_MS = 60 * 1000;
 
+// A limit is active until its `until` time passes (no `until` means active).
+const limitActive = (d, now) => !!d.limit && !(d.limit.until && d.limit.until <= now);
 const isRunning = (t) => t.status === 'doing' || t.status === 'paused';
 const inFlight = (t, now) => !!t.dispatchedAt && now - t.dispatchedAt < DISPATCH_RETRY_MS;
 
@@ -23,7 +25,7 @@ function tick(now) {
   const tasks = store.db.tasks;
   let dispatched = false;
   for (const d of store.db.devices || []) {
-    if (d.removed || d.limit || !devices.isOnline(d, now)) continue;
+    if (d.removed || limitActive(d, now) || !devices.isOnline(d, now)) continue;
     const mine = tasks.filter((t) => t.deviceId === d.id);
     let running = mine.filter((t) => isRunning(t) || (t.status === 'queue' && inFlight(t, now))).length;
     const max = d.maxConcurrent || 1;
@@ -52,7 +54,7 @@ function waitingNote(t, now) {
   if (t.status === 'doing' && !online) return d.name + ' went offline, still working locally';
   if (t.status === 'queue' && !t.hold) {
     if (!online) return 'Waiting for ' + d.name + ' to come online';
-    if (d.limit) return 'Waiting for the Claude limit to reset';
+    if (limitActive(d, now)) return 'Waiting for the Claude limit to reset';
   }
   return null;
 }

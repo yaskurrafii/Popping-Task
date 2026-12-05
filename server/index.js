@@ -302,6 +302,18 @@ const FORWARD = {
   }
 };
 
+// Hub-side state checks (the runner only sees commands, so the hub must refuse impossible ones).
+const GUARDS = {
+  start: (t) => t.status === 'queue' || 'Only queued tasks can be started',
+  retry: (t) => t.status === 'failed' || 'Only stopped tasks can be retried',
+  nudge: (t) => t.status === 'doing' || 'The agent is not working on this task',
+  approve: (t) => t.status === 'review' || 'Only tasks in review can be approved',
+  changes: (t) => t.status === 'review' || 'Only tasks in review can get change requests',
+  answer: (t) => !!t.question || 'There is no open question on this task',
+  resume: (t) => t.status === 'paused' || 'This task is not paused',
+  requeue: (t) => (t.status !== 'done' && t.status !== 'review') || 'Finished tasks cannot be requeued'
+};
+
 function taskDevice(t) {
   const d = t.deviceId && devices.get(t.deviceId);
   if (!d) throw bad('Needs a device');
@@ -316,6 +328,8 @@ route('POST', /^\/api\/tasks\/([\w-]+)\/(\w+)$/, async (req, res, m) => {
   if (name !== 'start' && !FORWARD[name]) throw new HttpError(404, 'Unknown action');
   const body = await readBody(req);
   const payload = name === 'start' ? null : FORWARD[name](body);
+  const ok = GUARDS[name](t);
+  if (ok !== true) throw bad(ok);
   const d = taskDevice(t);
   if (name === 'start') {
     t.hold = false;

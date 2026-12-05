@@ -17,10 +17,10 @@ const ICON = {
 
 const AVATARS = [['#E4EAFC', '#1C3A9E'], ['#FBEBDF', '#8A3B10'], ['#E3F3E8', '#1D6B3A'], ['#F1E6F7', '#6A2C8A'], ['#E7E7E3', '#16181D']];
 const COLUMNS = [
-  { key: 'queue', label: 'Queued', dot: '#8A8E96' },
-  { key: 'doing', label: 'Agent working', dot: '#2F5BEA' },
-  { key: 'review', label: 'Needs your review', dot: '#C2581F' },
-  { key: 'done', label: 'Done', dot: '#23894A' }
+  { key: 'queue', label: 'Queued', short: 'Queued', dot: '#8A8E96' },
+  { key: 'doing', label: 'Agent working', short: 'Working', dot: '#2F5BEA' },
+  { key: 'review', label: 'Needs your review', short: 'Review', dot: '#C2581F' },
+  { key: 'done', label: 'Done', short: 'Done', dot: '#23894A' }
 ];
 const STATUS = {
   queue: ['Queued', '#EFEFEA', '#3E424A'],
@@ -56,6 +56,8 @@ const ui = {
   openTask: null,
   targets: new Set(),
   model: storageGet('tp.model') || 'default',
+  tab: storageGet('tp.tab'),   // phone layout: which column is showing
+  menu: false,                 // phone layout: board list open
   busy: false,
   devicesPanel: false,
   pairIds: null,         // device ids at the time the code was made
@@ -281,10 +283,17 @@ function renderColumns() {
   const b = board();
   if (!b) return;
   const tasks = S.tasks.filter((t) => t.boardId === b.id);
+  if (!COLUMNS.some((c) => c.key === ui.tab)) ui.tab = COLUMNS[0].key;
+  setHtml($('#col-tabs'), COLUMNS.map((c) => {
+    const on = c.key === ui.tab;
+    const count = tasks.filter((t) => columnOf(t) === c.key).length;
+    return '<button type="button" role="tab" class="col-tab' + (on ? ' on' : '') + '" aria-selected="' + on + '" data-action="pick-tab" data-id="' + c.key + '"><span class="dot" style="background:' + c.dot + '"></span>' + c.short + '<span class="n">' + count + '</span></button>';
+  }).join(''));
+  $('#columns').dataset.tab = ui.tab;
   $('#columns').innerHTML = COLUMNS.map((c) => {
     let list = tasks.filter((t) => columnOf(t) === c.key);
     list = c.key === 'done' ? list.sort((x, y) => (y.doneAt || 0) - (x.doneAt || 0)) : list.sort((x, y) => x.createdAt - y.createdAt);
-    return '<div class="column"><div class="col-head"><span class="dot" style="background:' + c.dot + '"></span><h2>' + c.label + '</h2><span class="n">' + list.length + '</span></div>' +
+    return '<div class="column' + (c.key === ui.tab ? ' current' : '') + '"><div class="col-head"><span class="dot" style="background:' + c.dot + '"></span><h2>' + c.label + '</h2><span class="n">' + list.length + '</span></div>' +
       (list.length ? list.map(card).join('') : '<p class="empty-col">No tasks yet</p>') + '</div>';
   }).join('');
 }
@@ -654,8 +663,10 @@ function hideLogin() {
 }
 
 const actions = {
-  'pick-board': (el) => { ui.board = el.dataset.id; ui.targets.clear(); ui.folderPanel = false; storageSet('tp.board', ui.board); renderAll(); },
-  'open-board-modal': () => openBoardModal(),
+  'toggle-menu': () => setMenu(!ui.menu),
+  'pick-tab': (el) => { ui.tab = el.dataset.id; storageSet('tp.tab', ui.tab); renderColumns(); },
+  'pick-board': (el) => { setMenu(false); ui.board = el.dataset.id; ui.targets.clear(); ui.folderPanel = false; storageSet('tp.board', ui.board); renderAll(); },
+  'open-board-modal': () => { setMenu(false); openBoardModal(); },
   'close-board-modal': () => closeBoardModal(),
   'toggle-modal-folder': (el) => {
     const id = el.dataset.id;
@@ -748,6 +759,12 @@ const actions = {
   }
 };
 
+function setMenu(open) {
+  ui.menu = open;
+  document.body.classList.toggle('menu-open', open);
+  $('#menu-btn').setAttribute('aria-expanded', String(open));
+}
+
 document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-action]');
   if (!el || !actions[el.dataset.action]) return;
@@ -793,7 +810,8 @@ $('#task-input').addEventListener('keydown', (e) => {
 });
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
-  if (ui.openTask) closeTask();
+  if (ui.menu) setMenu(false);
+  else if (ui.openTask) closeTask();
   else if (ui.devicesPanel) closeDevices();
   else if (ui.boardModal) closeBoardModal();
 });

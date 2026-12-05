@@ -68,11 +68,11 @@ The hub listens on `127.0.0.1` only. [Tailscale](https://tailscale.com) gives yo
 4. On the phone open `https://<pc>.<tailnet>.ts.net` and log in.
 5. Use the browser's **Add to Home Screen** to install it as an app.
 
-Runners on other machines use that same `https://...ts.net` address as their hub URL.
+Runners on other machines use that same `https://...ts.net` address as their hub URL, so those machines need Tailscale installed and signed in to the same account.
 
 ## Start automatically
 
-Two scripts, run from PowerShell in the project folder (add `-Remove` to undo, `-DryRun` to only print what would be registered):
+Two scripts, run from PowerShell in the project folder (add `-Remove` to undo, `-DryRun` to only print what would be registered). Running a script again replaces the existing task. `-Role hub` must be run in PowerShell **as administrator** (right-click PowerShell, Run as administrator); `-Role runner` does not need it.
 
 ```powershell
 .\scripts\install-autostart.ps1 -Role hub      # task "Taskpilot Hub": starts at boot, asks once for your Windows password
@@ -81,7 +81,7 @@ Two scripts, run from PowerShell in the project folder (add `-Remove` to undo, `
 
 Both restart the process up to 3 times, a minute apart, if it crashes. If PowerShell blocks the script, run it with `powershell -ExecutionPolicy Bypass -File scripts\install-autostart.ps1 -Role hub`. Pair the runner once with `start-runner.cmd` before installing its task, because a scheduled task cannot answer the pairing prompt.
 
-To bring everything back after a power cut, also set the PC's BIOS/UEFI option **Restore on AC power loss = On** (the name varies: "AC Back", "After Power Loss"). The hub then starts at boot, and the runner at your next login (turn on Windows auto sign-in if the PC is unattended). Tasks that were running resume from their saved session.
+To bring everything back after a power cut, also set the PC's BIOS/UEFI option **Restore on AC power loss = On** (the name varies: "AC Back", "After Power Loss"). The hub is then up at boot, so the board is reachable from your phone. The runner starts when you log in, and until then tasks for that device wait ("Waiting for <device> to come online"). Once you log in, they start and tasks that were running resume from their saved session.
 
 ## When Claude hits its limit or the network drops
 
@@ -92,13 +92,13 @@ To bring everything back after a power cut, also set the PC's BIOS/UEFI option *
 
 ## How a task runs
 
-1. **Send to agent** puts the task in **Queued**. It starts when an agent slot is free, or when you click **Start**.
+1. **Send to agent** puts the task in **Queued**. It starts when an agent slot is free, or when you click **Start now**.
 2. Taskpilot creates a worktree for each repo the task touches and runs:
    `claude -p --output-format stream-json --permission-mode acceptEdits ...`
    The agent may only change files in the task's folders. It cannot commit, push, or switch branches itself.
 3. Every tool call (read, edit, command, plan update) becomes a line in the activity log.
 4. When the agent is done, Taskpilot commits, pushes, and opens a PR, and the task moves to **Needs your review**.
-5. Review the PR. Then click **Approve & merge** (with a token) or **Mark as done**, or use **Ask for changes** to send the agent back to work on the same branch.
+5. Review the PR. Then click **Approve**: if the device has a `githubToken` in `runner/config.json`, the runner merges the pull request, otherwise the task is just marked done. To send the agent back to work on the same branch, write in **Ask for changes** and click **Send to agent**.
 
 ## Project layout
 

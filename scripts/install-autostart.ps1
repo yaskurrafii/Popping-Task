@@ -29,6 +29,11 @@ if ($Remove) {
   return
 }
 
+if ($Role -eq 'hub' -and -not $DryRun) {
+  $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  if (-not $isAdmin) { throw 'Run PowerShell as administrator for -Role hub (a task that starts at boot needs it).' }
+}
+
 $node = (Get-Command node -ErrorAction Stop).Source
 # Run node directly (no cmd window that waits for a key), from the project folder.
 $action = New-ScheduledTaskAction -Execute $node -Argument $script -WorkingDirectory $root

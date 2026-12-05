@@ -44,7 +44,7 @@ test('queued task is dispatched to its online device as a run command', async ()
   assert.strictEqual(q[0].type, 'run');
   assert.strictEqual(q[0].taskId, t.id);
   assert.deepStrictEqual(Object.keys(q[0].payload.task).sort(),
-    ['branch', 'details', 'folderIds', 'id', 'key', 'model', 'sessionId', 'title', 'worktrees']);
+    ['branch', 'details', 'folderIds', 'folders', 'id', 'key', 'model', 'sessionId', 'title', 'worktrees']);
   assert.ok(t.dispatchedAt);
   scheduler.tick(Date.now()); // not dispatched twice
   assert.strictEqual(cmds(d).length, 1);

@@ -1,0 +1,96 @@
+'use strict';
+// Applies hub commands to local tasks. Delivery is at-least-once, so every handler is idempotent:
+// a command id seen before is skipped (data/handled.json keeps the last 500 ids), and repeats
+// that arrive with a new id (a second tab, a re-dispatch) are no-ops when already applied.
+const fs = require('fs');
+const path = require('path');
+const folders = require('./folders');
+
+const KEEP_HANDLED = 500;
+
+function create({ cfg, store, agent, outbox, dataDir, workspace }) {
+  const file = path.join(dataDir, 'handled.json');
+  let handled = [];
+  try { handled = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { /* first run */ }
+  if (!Array.isArray(handled)) handled = [];
+
+  function remember(id) {
+    handled.push(id);
+    if (handled.length > KEEP_HANDLED) handled.splice(0, handled.length - KEEP_HANDLED);
+    fs.mkdirSync(dataDir, { recursive: true });
+    const tmp = file + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(handled));
+    fs.renameSync(tmp, file);
+  }
+
+  function localTask(cmd) {
+    const t = store.task(cmd.taskId);
+    if (!t) throw new Error('This device has no record of the task');
+    return t;
+  }
+
+  const handlers = {
+    async run(cmd) {
+      const p = (cmd.payload && cmd.payload.task) || {};
+      const id = p.id || cmd.taskId;
+      if (!id || store.isDeleted(id)) return;
+      const existing = store.task(id);
+      if (existing && (agent.isRunning(id) || existing.status === 'review' || existing.status === 'done')) return;
+      const t = store.upsert(Object.assign({}, p, { id }));
+      await agent.start(t);
+    },
+    answer(cmd) {
+      const t = localTask(cmd);
+      if (!t.question) return; // already answered (e.g. from another tab)
+      agent.answer(t, String((cmd.payload && cmd.payload.text) || ''));
+    },
+    nudge: (cmd) => agent.nudge(localTask(cmd)),
+    requeue(cmd) {
+      const t = localTask(cmd);
+      if (t.status === 'queue') return;
+      agent.requeue(t);
+    },
+    changes: (cmd) => agent.requestChanges(localTask(cmd), String((cmd.payload && cmd.payload.text) || '')),
+    async approve(cmd) {
+      const t = localTask(cmd);
+      if (t.status === 'done') return;
+      await agent.approve(t);
+    },
+    retry: (cmd) => agent.retry(localTask(cmd)),
+    // Resume a paused task now (pausing arrives with the usage-limit work).
+    resume(cmd) {
+      const t = localTask(cmd);
+      if (agent.isRunning(t.id)) return;
+      return agent.start(t, { message: 'Continue the task from where you left off.' });
+    },
+    async delete(cmd) {
+      const t = store.task(cmd.taskId);
+      if (t) await agent.remove(t);
+      else if (cmd.taskId) store.markDeleted(cmd.taskId);
+    },
+    async addFolder(cmd) {
+      const { reqId, input } = cmd.payload || {};
+      try {
+        const folder = await folders.add(cfg, input, { workspace });
+        store.addFolderRecord(folder);
+        outbox.push({ type: 'folder.result', reqId, folder });
+      } catch (e) {
+        outbox.push({ type: 'folder.result', reqId, error: e.message });
+      }
+    }
+  };
+
+  async function handle(cmd) {
+    if (!cmd || !handlers[cmd.type]) throw new Error('Unknown command ' + (cmd && cmd.type));
+    if (cmd.id && handled.includes(cmd.id)) return;
+    try {
+      await handlers[cmd.type](cmd);
+    } finally {
+      if (cmd.id) remember(cmd.id);
+    }
+  }
+
+  return { handle };
+}
+
+module.exports = { create };

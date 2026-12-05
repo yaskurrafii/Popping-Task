@@ -4,6 +4,7 @@ const { EVENTS } = require('../shared/protocol');
 
 const REMOVED_MESSAGE = 'This device was removed from the hub. Pair it again to continue.';
 const BATCH = 100;
+const SEND_TIMEOUT_MS = 30000;
 
 class RemovedError extends Error {}
 
@@ -12,6 +13,7 @@ function create({ cfg, outbox, onCommand, onRemoved, pollWait = 25, backoff = [1
   let running = false;
   let removed = false;
   let abort = null;
+  let stopping = new AbortController(); // aborted by stop() so an event POST cannot hold it up
   const wakers = { send: null, poll: null }; // one per loop, so waking one never strands the other
   let loops = [];
   const acks = []; // command ids handled but not yet reported to the hub
@@ -32,7 +34,8 @@ function create({ cfg, outbox, onCommand, onRemoved, pollWait = 25, backoff = [1
     while (outbox.size || acks.length) {
       const events = outbox.pending().slice(0, BATCH);
       const ack = acks.slice();
-      await request('POST', '/runner/events', { events, ack });
+      const signal = AbortSignal.any([stopping.signal, AbortSignal.timeout(SEND_TIMEOUT_MS)]);
+      await request('POST', '/runner/events', { events, ack }, signal);
       acks.splice(0, ack.length);
       if (events.length) outbox.ackUpTo(events[events.length - 1].seq);
     }
@@ -105,12 +108,14 @@ function create({ cfg, outbox, onCommand, onRemoved, pollWait = 25, backoff = [1
     start() {
       if (running || removed) return;
       running = true;
+      stopping = new AbortController();
       outbox.onPush(() => { if (wakers.send) wakers.send(); });
       loops = [loop('send', sendStep), loop('poll', pollStep)];
     },
     async stop() {
       running = false;
       if (abort) abort.abort();
+      stopping.abort();
       wakeAll();
       await Promise.all(loops);
       loops = [];

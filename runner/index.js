@@ -1,5 +1,5 @@
 'use strict';
-// Taskpilot runner: connects out to the hub, receives commands and reports events.
+// Taskpilot runner: connects out to the hub, receives commands, runs agents and reports events.
 // Usage: node runner/index.js [--pair]
 const os = require('os');
 const path = require('path');
@@ -7,9 +7,12 @@ const readline = require('readline');
 const config = require('./config');
 const outboxLib = require('./outbox');
 const hubclient = require('./hubclient');
+const localstore = require('./localstore');
+const agentLib = require('./agent');
+const askserver = require('./askserver');
+const commandsLib = require('./commands');
 
 const DIR = __dirname;
-const DATA_DIR = path.join(DIR, 'data');
 
 function ask(rl, question, fallback) {
   return new Promise((resolve) => {
@@ -36,26 +39,55 @@ async function pairInteractively(cfg) {
   }
 }
 
+// Wire the runner together. `dir` holds data/ (tasks, outbox, handled ids), workspace/ (cloned
+// repos) and .taskpilot/ (worktrees, MCP configs). Extra options go to hubclient (tests).
+async function startRunner({ cfg, dir = DIR, onRemoved, ...clientOpts }) {
+  const dataDir = path.join(dir, 'data');
+  const workspace = path.join(dir, 'workspace');
+  const outbox = outboxLib.create(path.join(dataDir, 'outbox.json'));
+  const store = localstore.create(dataDir, outbox);
+  const agent = agentLib.create({ cfg, store, tpDir: path.join(dir, '.taskpilot'), workspace });
+  const asks = await askserver.start(agent);
+  agent.setAskServer(asks);
+  agent.recover();
+  const commands = commandsLib.create({ cfg, store, agent, outbox, dataDir, workspace });
+  const client = hubclient.create(Object.assign({
+    cfg,
+    outbox,
+    onCommand: (cmd) => commands.handle(cmd),
+    // Removed on the hub: stop the agents but keep their worktrees (hubclient prints the message).
+    onRemoved: async () => {
+      await agent.shutdown();
+      await asks.close();
+      if (onRemoved) onRemoved();
+    }
+  }, clientOpts));
+  client.start();
+
+  return {
+    store, agent, commands, client,
+    async stop() {
+      await client.stop();
+      await agent.shutdown();
+      await asks.close();
+    }
+  };
+}
+
 async function main() {
   const cfg = config.load(DIR);
   if (!cfg.token || process.argv.includes('--pair')) await pairInteractively(cfg);
 
-  const outbox = outboxLib.create(path.join(DATA_DIR, 'outbox.json'));
-  const client = hubclient.create({
-    cfg,
-    outbox,
-    // Agents are wired in a later step; for now commands are only logged and acked.
-    onCommand: async (cmd) => { console.log('[runner] command ' + cmd.type + (cmd.taskId ? ' for ' + cmd.taskId : '')); },
-    onRemoved: () => process.exit(1)
-  });
-  client.start();
+  const runner = await startRunner({ cfg, onRemoved: () => process.exit(1) });
   console.log('Runner connected to ' + cfg.hubUrl + '. Press Ctrl+C to stop.');
 
   process.on('SIGINT', async () => {
     console.log('\nStopping...');
-    await client.stop();
+    await runner.stop();
     process.exit(0);
   });
 }
 
-main().catch((e) => { console.error(e.message || e); process.exit(1); });
+module.exports = { startRunner };
+
+if (require.main === module) main().catch((e) => { console.error(e.message || e); process.exit(1); });

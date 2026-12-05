@@ -1,0 +1,223 @@
+'use strict';
+// The runner runs agents (a fake claude) against a real hub and a temp git repo.
+const { test, beforeEach, afterEach } = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync } = require('child_process');
+const { startHub } = require('./helpers');
+const scheduler = require('../server/scheduler');
+const devices = require('../server/devices');
+const { startRunner } = require('../runner/index');
+
+const FAKE = path.join(__dirname, 'fixtures', 'fake-claude.js');
+const silent = { log() {}, error() {} };
+
+async function until(fn, ms = 15000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (await fn()) return;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error('timed out waiting for condition');
+}
+
+const git = (cwd, ...args) => execFileSync('git', args, { cwd, windowsHide: true }).toString().trim();
+
+let base, hub, cookie, runner, device;
+
+function writeScript(steps) {
+  const file = path.join(base, 'script-' + Math.random().toString(36).slice(2) + '.json');
+  fs.writeFileSync(file, JSON.stringify(steps));
+  process.env.FAKE_CLAUDE_SCRIPT = file;
+}
+
+const init = { line: { type: 'system', subtype: 'init', session_id: 's-1' } };
+const result = (text) => ({ line: { type: 'result', subtype: 'success', is_error: false, result: text, total_cost_usd: 0.01, session_id: 's-1' } });
+
+beforeEach(async () => {
+  base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'tp-agent-')));
+  const repo = path.join(base, 'repos', 'app');
+  fs.mkdirSync(repo, { recursive: true });
+  git(repo, 'init', '-q', '-b', 'main');
+  git(repo, 'config', 'user.email', 't@example.com');
+  git(repo, 'config', 'user.name', 'Test');
+  git(repo, 'config', 'core.autocrlf', 'false');
+  fs.writeFileSync(path.join(repo, 'README.md'), '# app\n');
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-q', '-m', 'first');
+
+  hub = await startHub({ password: 'pw' });
+  cookie = await hub.login();
+  const { code } = (await hub.fetchJson('/api/devices/pair-code', { method: 'POST', cookie })).json;
+  const paired = (await hub.fetchJson('/runner/pair', { method: 'POST', body: { code, name: 'Laptop' } })).json;
+  device = devices.get(paired.deviceId);
+  hub.store.db.folders.push({ id: 'f_1', name: 'app', deviceId: device.id, path: repo });
+  hub.store.db.boards.push({ id: 'b_1', name: 'B', folderIds: ['f_1'] });
+
+  runner = await startRunner({
+    dir: path.join(base, 'runner'),
+    cfg: {
+      hubUrl: hub.url, token: paired.token, deviceId: paired.deviceId, maxConcurrent: 2,
+      allowedRoots: [path.join(base, 'repos')], githubToken: '', allowedTools: null,
+      claude: { bin: process.execPath, prefixArgs: [FAKE] }
+    },
+    pollWait: 1, backoff: [10, 20], ...silent
+  });
+  await until(() => devices.isOnline(device));
+});
+
+afterEach(async () => {
+  await runner.stop();
+  await hub.close();
+  delete process.env.FAKE_CLAUDE_SCRIPT;
+  fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 });
+});
+
+async function newTask(title) {
+  const r = await hub.fetchJson('/api/tasks', { method: 'POST', cookie, body: { boardId: 'b_1', title } });
+  scheduler.tick();
+  return hub.store.task(r.json.task.id);
+}
+const action = (t, name, body) => hub.fetchJson('/api/tasks/' + t.id + '/' + name, { method: 'POST', cookie, body: body || {} });
+const texts = (t) => t.log.map((e) => e.text);
+const repoDir = () => path.join(base, 'repos', 'app');
+
+test('run command: task goes doing → review on the hub, with a commit on taskpilot/t-1-… and log entries', async () => {
+  writeScript([
+    init,
+    { line: { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'u1', name: 'Write', input: { file_path: 'hello.txt', content: 'hi\n' } }] } } },
+    { write: { file: 'hello.txt', text: 'hi\n' } },
+    result('Added hello.txt'),
+    { exit: 0 }
+  ]);
+  const seen = [];
+  const onChange = () => { const s = t && t.status; if (s && seen[seen.length - 1] !== s) seen.push(s); };
+  let t = null;
+  hub.store.bus.on('change', onChange);
+  try {
+    t = await newTask('Add a hello file');
+    await until(() => t.status === 'review');
+  } finally { hub.store.bus.off('change', onChange); }
+
+  assert.ok(seen.includes('doing'), 'saw doing: ' + seen.join(','));
+  assert.strictEqual(t.branch, 'taskpilot/t-1-add-a-hello-file');
+  assert.strictEqual(t.summary, 'Added hello.txt');
+  assert.strictEqual(t.progress, 100);
+  assert.strictEqual(t.dispatchedAt, undefined);
+  assert.strictEqual(t.question, null);
+  const log = texts(t);
+  assert.ok(log.includes('Claude Code started working'), log.join(' | '));
+  assert.ok(log.includes('Created a working copy of app'));
+  assert.ok(log.includes('Wrote a file'));
+  assert.ok(log.some((x) => /^Committed \w+ in app$/.test(x)));
+  assert.ok(log.includes('app has no GitHub remote, so the commit stays on the local branch'));
+  // the commit is on the task branch; the default branch is untouched
+  assert.strictEqual(git(repoDir(), 'log', '-1', '--format=%s', 'taskpilot/t-1-add-a-hello-file'), 'T-1: Add a hello file');
+  assert.strictEqual(git(repoDir(), 'show', 'taskpilot/t-1-add-a-hello-file:hello.txt'), 'hi');
+  assert.strictEqual(git(repoDir(), 'rev-list', '--count', 'main'), '1');
+  // the worktree lives under the runner's .taskpilot folder
+  assert.ok(fs.existsSync(path.join(base, 'runner', '.taskpilot', 'worktrees', 'T-1', 'app', 'hello.txt')));
+  // a second `run` for the same task (re-dispatch) is a no-op
+  await runner.commands.handle({ id: 'c_again', type: 'run', taskId: t.id, payload: { task: { id: t.id, key: t.key, title: t.title, folderIds: ['f_1'], folders: [{ id: 'f_1', name: 'app', path: repoDir() }] } } });
+  assert.strictEqual(runner.store.task(t.id).status, 'review');
+});
+
+test('ask_user: hub task gets a question; answer command lets the run finish', async () => {
+  writeScript([
+    init,
+    { ask: { question: 'Which colour?', options: ['Blue', 'Red'] } },
+    { write: { file: 'colour.txt', text: '{{answer}}\n' } },
+    result('Done'),
+    { exit: 0 }
+  ]);
+  const t = await newTask('Pick a colour');
+  await until(() => t.question);
+  assert.strictEqual(t.question.text, 'Which colour?');
+  assert.deepStrictEqual(t.question.options, ['Blue', 'Red']);
+  assert.ok(texts(t).includes('Asked you: Which colour?'));
+  assert.strictEqual(t.status, 'doing');
+
+  const r = await action(t, 'answer', { text: 'Blue' });
+  assert.strictEqual(r.status, 200);
+  await until(() => t.status === 'review');
+  assert.strictEqual(t.question, null);
+  assert.ok(texts(t).includes('You answered: Blue'));
+  assert.strictEqual(git(repoDir(), 'show', 'taskpilot/t-1-pick-a-colour:colour.txt'), 'The user answered: Blue');
+});
+
+test('the same approve command twice merges/marks done once', async () => {
+  writeScript([init, { write: { file: 'a.txt', text: 'a\n' } }, result('ok'), { exit: 0 }]);
+  const t = await newTask('Make a');
+  await until(() => t.status === 'review');
+  const wt = path.join(base, 'runner', '.taskpilot', 'worktrees', 'T-1', 'app');
+  assert.ok(fs.existsSync(wt));
+
+  // two tabs: both approves pass the hub's check before the runner reports back
+  const [a, b] = await Promise.all([action(t, 'approve'), action(t, 'approve')]);
+  assert.deepStrictEqual([a.status, b.status], [200, 200]);
+  await until(() => t.status === 'done');
+  await until(() => !(hub.store.db.commands[device.id] || []).length);
+  await runner.client.flush();
+
+  const log = texts(t);
+  assert.strictEqual(log.filter((x) => x === 'Marked as done').length, 1, log.join(' | '));
+  assert.ok(!t.log.some((e) => e.kind === 'Error'), log.join(' | '));
+  assert.ok(!fs.existsSync(wt), 'worktree removed after approve');
+  const handled = JSON.parse(fs.readFileSync(path.join(base, 'runner', 'data', 'handled.json'), 'utf8'));
+  assert.strictEqual(handled.length, 3); // run + two approves
+
+  // a resend of an already handled command id is skipped (nudge on a done task would throw)
+  const nudge = { id: 'c_nudge', type: 'nudge', taskId: t.id, payload: {} };
+  await assert.rejects(runner.commands.handle(nudge), /not working/);
+  await runner.commands.handle(nudge);
+});
+
+test('delete command removes the worktree and the local record', async () => {
+  writeScript([init, { sleep: 30000 }, result('never'), { exit: 0 }]);
+  const t = await newTask('Long job');
+  await until(() => t.status === 'doing' && runner.agent.isRunning(t.id));
+  const wt = path.join(base, 'runner', '.taskpilot', 'worktrees', 'T-1', 'app');
+  await until(() => fs.existsSync(wt));
+
+  assert.strictEqual((await hub.fetchJson('/api/tasks/' + t.id, { method: 'DELETE', cookie })).status, 200);
+  await until(() => !runner.store.task(t.id));
+  assert.ok(!runner.agent.isRunning(t.id));
+  assert.ok(!fs.existsSync(wt), 'worktree removed');
+  assert.ok(!git(repoDir(), 'worktree', 'list').includes('T-1'));
+  const saved = JSON.parse(fs.readFileSync(path.join(base, 'runner', 'data', 'tasks.json'), 'utf8'));
+  assert.ok(!saved.tasks.some((x) => x.id === t.id));
+
+  // a late `run` for the deleted task is ignored
+  await runner.commands.handle({ id: 'c_late', type: 'run', taskId: t.id, payload: { task: { id: t.id, key: t.key, title: t.title, folderIds: ['f_1'], folders: [{ id: 'f_1', name: 'app', path: repoDir() }] } } });
+  assert.strictEqual(runner.store.task(t.id), null);
+  assert.ok(!fs.existsSync(wt));
+});
+
+test('a folder outside the allowed roots fails the task', async () => {
+  writeScript([init, result('ok'), { exit: 0 }]);
+  const outside = path.join(base, 'elsewhere');
+  fs.mkdirSync(outside);
+  hub.store.db.folders[0].path = outside;
+  const t = await newTask('Sneaky');
+  await until(() => t.status === 'failed');
+  assert.strictEqual(t.error, 'That folder is outside the folders this device allows (' + path.join(base, 'repos') + ')');
+});
+
+test('addFolder command: the runner inspects the folder and the hub records it', async () => {
+  const other = path.join(base, 'repos', 'other');
+  fs.mkdirSync(other);
+  git(other, 'init', '-q', '-b', 'main');
+  const ok = await hub.fetchJson('/api/folders', { method: 'POST', cookie, body: { deviceId: device.id, input: other } });
+  assert.strictEqual(ok.status, 200, JSON.stringify(ok.json));
+  assert.strictEqual(ok.json.folder.name, 'other');
+  assert.strictEqual(ok.json.folder.deviceId, device.id);
+  assert.strictEqual(ok.json.folder.defaultBranch, 'main');
+  const local = JSON.parse(fs.readFileSync(path.join(base, 'runner', 'data', 'folders.json'), 'utf8'));
+  assert.ok(local.some((f) => f.path.toLowerCase() === other.toLowerCase()));
+
+  const bad = await hub.fetchJson('/api/folders', { method: 'POST', cookie, body: { deviceId: device.id, input: path.join(base, 'elsewhere') } });
+  assert.strictEqual(bad.status, 400);
+  assert.strictEqual(bad.json.error, 'That folder is outside the folders this device allows (' + path.join(base, 'repos') + ')');
+});

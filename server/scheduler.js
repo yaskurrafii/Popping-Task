@@ -14,7 +14,10 @@ function runPayload(t) {
   return {
     task: {
       id: t.id, key: t.key, title: t.title, details: t.details || '', model: t.model,
-      folderIds: t.folderIds || [], branch: t.branch || null, sessionId: t.sessionId || null,
+      folderIds: t.folderIds || [],
+      // The runner checks each path against its allowed roots before using it.
+      folders: (t.folderIds || []).map(store.folder).filter(Boolean).map((f) => ({ id: f.id, name: f.name, path: f.path })),
+      branch: t.branch || null, sessionId: t.sessionId || null,
       worktrees: t.worktrees || []
     }
   };

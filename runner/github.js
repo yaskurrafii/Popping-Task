@@ -1,8 +1,13 @@
 'use strict';
-// GitHub REST calls for pull requests. Only used when GITHUB_TOKEN is set.
+// GitHub REST calls for pull requests. Only used when the runner has a GitHub token.
+
+let cfg = {};
+
+// Read the token from the runner config (GITHUB_TOKEN in the environment still works).
+function configure(c) { cfg = c || {}; }
 
 function token() {
-  return (process.env.GITHUB_TOKEN || '').trim();
+  return String(cfg.githubToken || process.env.GITHUB_TOKEN || '').trim();
 }
 
 async function call(method, url, body) {
@@ -46,4 +51,4 @@ function mergePR(slug, number) {
   return call('PUT', '/repos/' + slug + '/pulls/' + number + '/merge', { merge_method: 'squash' });
 }
 
-module.exports = { token, createPR, mergePR };
+module.exports = { configure, token, createPR, mergePR };

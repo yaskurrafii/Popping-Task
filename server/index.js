@@ -85,8 +85,7 @@ function publicState() {
         merged: !!w.merged, error: w.error || null
       }))
     })),
-    running: db.tasks.filter((t) => t.status === 'doing' || t.status === 'paused').map((t) => t.id),
-    config: {
+    running: db.tasks.filter((t) => t.status === 'doing' || t.status === 'paused').map((t) => t.id),    config: {
       hasGithubToken: false,
       stuckAfterSec: parseInt(process.env.STUCK_AFTER_SEC || '180', 10) || 180
     }
@@ -141,11 +140,11 @@ async function addFolder(deviceId, input) {
     id: store.id('f'),
     name: uniqueFolderName(str(info.name, 60) || path.basename(info.path) || 'folder'),
     deviceId: d.id,
-    path: info.path,
-    repoRoot: info.repoRoot,
-    remote: info.remote,
-    slug: info.slug,
-    defaultBranch: info.defaultBranch,
+    path: info.path.slice(0, 1000),
+    repoRoot: str(info.repoRoot, 1000),
+    remote: str(info.remote, 1000),
+    slug: str(info.slug, 200),
+    defaultBranch: str(info.defaultBranch, 200),
     addedAt: Date.now()
   };
   store.db.folders.push(folder);
@@ -198,7 +197,7 @@ route('PATCH', /^\/api\/folders\/([\w-]+)$/, async (req, res, m) => {
 route('DELETE', /^\/api\/folders\/([\w-]+)$/, (req, res, m) => {
   const f = store.folder(m[1]);
   if (!f) throw new HttpError(404, 'Folder not found');
-  const busy = store.db.tasks.some((t) => (t.status === 'doing') && (t.folderIds || []).includes(f.id));
+  const busy = store.db.tasks.some((t) => (t.status === 'doing' || t.status === 'paused') && (t.folderIds || []).includes(f.id));
   if (busy) throw bad('An agent is working in this folder right now');
   store.db.folders.splice(store.db.folders.indexOf(f), 1);
   for (const b of store.db.boards) b.folderIds = b.folderIds.filter((id) => id !== f.id);
@@ -333,16 +332,17 @@ route('POST', /^\/api\/tasks\/([\w-]+)\/(\w+)$/, async (req, res, m) => {
     store.save();
     scheduler.tick();
   } else {
-    devices.enqueue(d.id, { type: name, taskId: t.id, payload });
+    devices.enqueue(d.id, { type: name, taskId: t.id, payload: Object.assign({}, payload, { task: scheduler.taskSnapshot(t) }) });
   }
   return { ok: true };
 });
 
 function removeTask(t) {
+  const task = scheduler.taskSnapshot(t); // taken while the task's folders are still known
   const i = store.db.tasks.indexOf(t);
   if (i >= 0) store.db.tasks.splice(i, 1);
   const d = t.deviceId && devices.get(t.deviceId);
-  if (d && !d.removed) devices.enqueue(d.id, { type: 'delete', taskId: t.id, payload: {} });
+  if (d && !d.removed) devices.enqueue(d.id, { type: 'delete', taskId: t.id, payload: { task } });
   store.save();
 }
 
@@ -360,10 +360,18 @@ route('DELETE', /^\/api\/devices\/([\w-]+)$/, (req, res, m) => {
   return { ok: true };
 });
 
+// Hand the folders and tasks of a removed or offline device to another device.
+route('POST', /^\/api\/devices\/([\w-]+)\/move-to$/, async (req, res, m) => {
+  const body = await readBody(req);
+  const moved = devices.moveTo(m[1], body.targetDeviceId);
+  scheduler.tick();
+  return Object.assign({ ok: true }, moved);
+});
+
 // Runner endpoints authenticate with a device token, not the session cookie.
 route('POST', /^\/runner\/pair$/, async (req) => {
   const body = await readBody(req);
-  const out = devices.pair(body.code, body.name);
+  const out = devices.pair(body.code, body.name, body.deviceId);
   scheduler.migrateOnPair(devices.get(out.deviceId));
   return out;
 });
@@ -377,7 +385,10 @@ route('GET', /^\/runner\/ping$/, (req) => {
 route('GET', /^\/runner\/commands$/,(req, res) => {
   const device = devices.authRunner(req);
   if (!device) throw new HttpError(401, 'Unknown or removed device');
-  devices.pollCommands(device, req, res, new URL(req.url, 'http://localhost').searchParams.get('wait'));
+  const q = new URL(req.url, 'http://localhost').searchParams;
+  // Commands the runner is still handling (not acked yet) are left out, so the poll can wait.
+  const skip = String(q.get('skip') || '').split(',').filter(Boolean).slice(0, 500);
+  devices.pollCommands(device, req, res, q.get('wait'), skip);
   return undefined;
 });
 
@@ -386,6 +397,12 @@ route('POST', /^\/runner\/events$/,async (req) => {
   if (!device) throw new HttpError(401, 'Unknown or removed device');
   const body = await readBody(req);
   let changed = false;
+  // A new outbox (lost or corrupted on the device) numbers its events from 1 again.
+  if (typeof body.epoch === 'string' && body.epoch && body.epoch.length <= 100 && body.epoch !== device.epoch) {
+    if (device.epoch) device.lastSeq = 0;
+    device.epoch = body.epoch;
+    changed = true;
+  }
   for (const ev of Array.isArray(body.events) ? body.events : []) {
     if (!ev || !Number.isInteger(ev.seq) || ev.seq <= (device.lastSeq || 0)) continue;
     try { applyEvent(device, ev); } catch (e) { console.error('[events] failed to apply ' + ev.type + ':', e.message); }
@@ -394,6 +411,8 @@ route('POST', /^\/runner\/events$/,async (req) => {
   }
   devices.ack(device.id, body.ack);
   if (changed) { store.save(); scheduler.tick(); }
+  // On disk before the runner is told it may forget these events (a power cut must not lose them).
+  if (changed || (Array.isArray(body.ack) && body.ack.length)) store.flush();
   return { ackSeq: device.lastSeq || 0 };
 });
 
@@ -413,6 +432,29 @@ function isLoopback(host) {
   return host === 'localhost' || host === '::1' || host === '[::1]' || /^127\./.test(host);
 }
 
+const LOCAL_HOST_HEADER = /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/i;
+
+// Checks before any route runs:
+// - Without a password the hub is for this PC only. Other Host names (DNS rebinding) and requests
+//   relayed by `tailscale serve` (they carry Tailscale-User-Login) are refused.
+// - State-changing calls must be JSON, which a plain HTML form or a "simple" cross-site request
+//   cannot send (CSRF).
+function checkRequest(req, url, password) {
+  if (!password) {
+    if (!LOCAL_HOST_HEADER.test(String(req.headers.host || ''))) {
+      throw new HttpError(403, 'This hub has no HUB_PASSWORD, so it only answers on localhost');
+    }
+    if (req.headers['tailscale-user-login'] !== undefined) {
+      throw new HttpError(403, 'Set HUB_PASSWORD before publishing the hub with tailscale serve');
+    }
+  }
+  const changes = req.method === 'POST' || req.method === 'PATCH' || req.method === 'DELETE' || req.method === 'PUT';
+  if (changes && (url.pathname.startsWith('/api/') || url.pathname.startsWith('/runner/'))) {
+    const type = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    if (type !== 'application/json') throw new HttpError(415, 'Send the request as application/json');
+  }
+}
+
 async function createHub(opts) {
   opts = opts || {};
   const dataDir = opts.dataDir;
@@ -427,6 +469,7 @@ async function createHub(opts) {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     try {
+      checkRequest(req, url, password);
       if (req.method === 'POST' && url.pathname === '/api/login') {
         return sendJson(res, 200, auth.login(req, res, await readBody(req)));
       }

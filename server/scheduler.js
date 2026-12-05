@@ -23,6 +23,12 @@ function runPayload(t) {
   };
 }
 
+// What a task command carries so a runner that has no record of the task (one migrated from the
+// single-process Taskpilot, or a lost local record) can adopt it. The runner checks every part.
+function taskSnapshot(t) {
+  return Object.assign(runPayload(t).task, { status: t.status });
+}
+
 function tick(now) {
   now = now === undefined ? Date.now() : now;
   const tasks = store.db.tasks;
@@ -69,9 +75,10 @@ function migrateOnPair(device) {
   for (const t of store.db.tasks) {
     if (t.deviceId) continue;
     t.deviceId = device.id;
+    t.question = null; // the agent that asked it is gone
     if (t.status === 'doing') { t.status = 'queue'; delete t.dispatchedAt; }
   }
   store.save();
 }
 
-module.exports = { tick, waitingNote, migrateOnPair };
+module.exports = { tick, waitingNote, migrateOnPair, runPayload, taskSnapshot };

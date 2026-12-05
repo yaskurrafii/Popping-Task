@@ -46,7 +46,9 @@ function createPairCode() {
   return { code, expiresAt };
 }
 
-function pair(code, name) {
+// Trade a pairing code for a runner token. A runner that was paired before sends its old deviceId:
+// it keeps that id (and so its folders and tasks), gets a new token, and is no longer removed.
+function pair(code, name, deviceId) {
   if (now() < lockedUntil) throw httpError(429, 'Too many wrong codes. Try again in a minute.');
   code = typeof code === 'string' ? code.trim() : '';
   const exp = codes.get(code);
@@ -58,8 +60,15 @@ function pair(code, name) {
   codes.delete(code);
   fails = 0;
   name = typeof name === 'string' ? name.trim().slice(0, 40) : '';
-  if (!name) name = 'Device ' + (list().length + 1);
   const token = crypto.randomBytes(32).toString('hex');
+  const known = typeof deviceId === 'string' && deviceId ? get(deviceId) : null;
+  if (known) {
+    Object.assign(known, { tokenHash: hash(token), removed: false, lastSeenAt: null });
+    if (name) known.name = name;
+    store.save();
+    return { deviceId: known.id, token };
+  }
+  if (!name) name = 'Device ' + (list().length + 1);
   const device = {
     id: store.id('d'), name, tokenHash: hash(token), createdAt: now(), lastSeenAt: null,
     maxConcurrent: 2, claudeOk: null, limit: null, removed: false, lastSeq: 0
@@ -93,7 +102,7 @@ function isOnline(device, at) {
 
 function publicList() {
   return list().filter((d) => !d.removed).map((d) => ({
-    id: d.id, name: d.name, online: isOnline(d), lastSeenAt: d.lastSeenAt,
+    id: d.id, name: d.name, online: isOnline(d), lastSeenAt: d.lastSeenAt, maxConcurrent: d.maxConcurrent || 1,
     running: store.db.tasks.filter((t) => t.deviceId === d.id && (t.status === 'doing' || t.status === 'paused')).length, claudeOk: d.claudeOk, limit: d.limit
   }));
 }
@@ -106,7 +115,37 @@ function remove(id) {
   const w = waiters.get(id);
   if (w) for (const p of Array.from(w)) finishPoll(id, p, []);
   if (store.db.commands) delete store.db.commands[id];
+  // Its running tasks cannot report back any more: stop them so folders and boards can be deleted.
+  for (const t of store.db.tasks) {
+    if (t.deviceId !== id || (t.status !== 'doing' && t.status !== 'paused')) continue;
+    Object.assign(t, { status: 'failed', error: 'Device removed', pause: null, question: null });
+    delete t.dispatchedAt;
+  }
   store.save();
+}
+
+// Give the folders and tasks of a removed or offline device to another device. Tasks that were
+// running there stop (Retry starts them on the new device).
+function moveTo(fromId, toId) {
+  const from = get(fromId);
+  if (!from) throw httpError(404, 'Device not found');
+  const to = typeof toId === 'string' ? get(toId) : null;
+  if (!to || to.removed) throw httpError(400, 'Pick a device to move to');
+  if (to.id === from.id) throw httpError(400, 'Pick another device');
+  if (!from.removed && isOnline(from)) throw httpError(409, from.name + ' is online. Remove it or wait until it is offline');
+  let folders = 0, tasks = 0;
+  for (const f of store.db.folders) if (f.deviceId === from.id) { f.deviceId = to.id; folders++; }
+  for (const t of store.db.tasks) {
+    if (t.deviceId !== from.id) continue;
+    t.deviceId = to.id;
+    tasks++;
+    delete t.dispatchedAt;
+    if (t.status === 'doing' || t.status === 'paused') {
+      Object.assign(t, { status: 'failed', error: 'Moved from ' + from.name + '. Click Retry to run it on ' + to.name, pause: null, question: null });
+    }
+  }
+  store.save();
+  return { folders, tasks };
 }
 
 function get(id) {
@@ -125,8 +164,14 @@ function enqueue(deviceId, { type, taskId, payload }) {
   queue(deviceId).push(command);
   store.save();
   const w = waiters.get(deviceId);
-  if (w) for (const p of Array.from(w)) finishPoll(deviceId, p, queue(deviceId));
+  if (w) for (const p of Array.from(w)) finishPoll(deviceId, p, pendingFor(deviceId, p.skip));
   return command;
+}
+
+// Queued commands minus those the runner says it is still handling.
+function pendingFor(deviceId, skip) {
+  const q = queue(deviceId);
+  return skip && skip.size ? q.filter((c) => !skip.has(c.id)) : q;
 }
 
 function finishPoll(deviceId, p, commands) {
@@ -140,10 +185,11 @@ function finishPoll(deviceId, p, commands) {
 }
 
 // Answer now if commands are pending, else hold the request open up to waitSec.
-function pollCommands(device, req, res, waitSec) {
-  const pending = queue(device.id);
+// skip: ids of commands the runner already has (still being handled, not acked yet).
+function pollCommands(device, req, res, waitSec, skip) {
+  const p = { res, timer: null, skip: new Set(skip || []) };
+  const pending = pendingFor(device.id, p.skip);
   const secs = Math.max(0, Math.min(Number(waitSec) || 0, 25));
-  const p = { res, timer: null };
   if (pending.length || !secs) { finishPoll(device.id, p, pending); return; }
   if (!waiters.has(device.id)) waiters.set(device.id, new Set());
   waiters.get(device.id).add(p);
@@ -168,4 +214,4 @@ function ack(deviceId, ids) {
   if (keep.length !== q.length) { store.db.commands[deviceId] = keep; store.save(); }
 }
 
-module.exports = { enqueue, pollCommands, releasePolls, ack, setNow, reset, createPairCode, pair, authRunner, isOnline, publicList, remove, get };
+module.exports = { enqueue, pollCommands, releasePolls, ack, setNow, reset, createPairCode, pair, authRunner, isOnline, publicList, remove, moveTo, get };

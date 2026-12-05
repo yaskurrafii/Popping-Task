@@ -4,6 +4,8 @@ const crypto = require('crypto');
 
 const COOKIE = 'tp_session';
 const MAX_AGE_SEC = 30 * 24 * 3600;
+const MAX_FAILS = 10; // wrong passwords allowed per FAIL_WINDOW_MS
+const FAIL_WINDOW_MS = 60 * 1000;
 
 function digest(s) {
   return crypto.createHash('sha256').update(String(s)).digest();
@@ -20,14 +22,23 @@ function parseCookies(req) {
 
 function createAuth(password) {
   const sessions = new Map(); // token -> expiry ms
+  let fails = []; // times of recent wrong passwords
   const secure = (req) => String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
   const cookie = (req, value, maxAge) =>
     COOKIE + '=' + value + '; HttpOnly; SameSite=Lax; Path=/; Max-Age=' + maxAge + (secure(req) ? '; Secure' : '');
 
   return {
     login(req, res, body) {
+      const now = Date.now();
+      fails = fails.filter((at) => now - at < FAIL_WINDOW_MS);
+      if (fails.length >= MAX_FAILS) {
+        const err = new Error('Too many wrong passwords. Try again in a minute.');
+        err.status = 429;
+        throw err;
+      }
       const given = body && typeof body.password === 'string' ? body.password : '';
       if (!password || !crypto.timingSafeEqual(digest(given), digest(password))) {
+        fails.push(now);
         const err = new Error('Wrong password');
         err.status = 401;
         throw err;

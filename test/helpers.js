@@ -11,7 +11,8 @@ async function startHub(opts = {}) {
 
   async function fetchJson(p, { method = 'GET', body, cookie } = {}) {
     const headers = {};
-    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    // The hub only accepts JSON for state-changing calls, as the web UI sends them.
+    if (body !== undefined || method !== 'GET') headers['Content-Type'] = 'application/json';
     if (cookie) headers.Cookie = cookie;
     const res = await fetch(hub.url + p, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
     const text = await res.text();

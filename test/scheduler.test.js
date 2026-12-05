@@ -156,7 +156,11 @@ test('actions on an online device enqueue a command of the same name and keep th
   r = await hub.fetchJson('/api/tasks/' + t.id + '/changes', { method: 'POST', cookie, body: { text: 'more' } });
   assert.strictEqual(r.status, 200);
   assert.deepStrictEqual(cmds(d).map((c) => c.type), ['answer', 'retry', 'nudge', 'requeue', 'approve', 'resume', 'changes']);
-  assert.deepStrictEqual(cmds(d)[0].payload, { text: 'because' });
+  assert.strictEqual(cmds(d)[0].payload.text, 'because');
+  // every task command carries the task, so a runner without a record of it can adopt it
+  assert.strictEqual(cmds(d)[0].payload.task.id, t.id);
+  assert.strictEqual(cmds(d)[0].payload.task.key, t.key);
+  assert.strictEqual(cmds(d)[6].payload.task.status, 'review');
   assert.strictEqual(t.question.id, 'q1');
   r = await hub.fetchJson('/api/tasks/' + t.id + '/answer', { method: 'POST', cookie, body: { text: '' } });
   assert.strictEqual(r.status, 400);
@@ -316,4 +320,113 @@ test('a device limit that has expired no longer blocks dispatch or shows a waiti
   assert.strictEqual(scheduler.waitingNote(t, Date.now()), null);
   scheduler.tick(Date.now());
   assert.strictEqual(cmds(d).length, 1);
+});
+
+test('migrated tasks lose a stale question', async () => {
+  setup(null);
+  const db = hub.store.db;
+  db.tasks.push({ id: 't_old', key: 'T-9', boardId: 'b_1', title: 'Old', status: 'review', folderIds: ['f_1'], question: { id: 'q', text: 'Gone?' }, log: [] });
+  const d = await pairDevice('PC');
+  const t = hub.store.task('t_old');
+  assert.strictEqual(t.deviceId, d.id);
+  assert.strictEqual(t.question, null);
+  assert.strictEqual(t.status, 'review');
+});
+
+test('pairing again with the old deviceId keeps the id, folders and tasks, with a new token', async () => {
+  const pair = async (body) => {
+    const { code } = (await hub.fetchJson('/api/devices/pair-code', { method: 'POST', cookie })).json;
+    return hub.fetchJson('/runner/pair', { method: 'POST', body: Object.assign({ code }, body) });
+  };
+  const first = (await pair({ name: 'PC' })).json;
+  const d = hub.store.db.devices.find((x) => x.id === first.deviceId);
+  const { boardId, folderId } = setup(d);
+  const t = hub.store.task((await newTask(boardId)).json.task.id);
+  await hub.fetchJson('/api/devices/' + d.id, { method: 'DELETE', cookie }); // e.g. removed by mistake
+
+  // a wrong code does not revive it
+  const bad = await hub.fetchJson('/runner/pair', { method: 'POST', body: { code: '00000000', name: 'PC', deviceId: d.id } });
+  assert.strictEqual(bad.status, 400);
+  assert.strictEqual(d.removed, true);
+
+  const again = await pair({ name: 'PC (new)', deviceId: d.id });
+  assert.strictEqual(again.status, 200);
+  assert.strictEqual(again.json.deviceId, d.id);
+  assert.notStrictEqual(again.json.token, first.token);
+  assert.strictEqual(hub.store.db.devices.length, 1);
+  assert.strictEqual(d.removed, false);
+  assert.strictEqual(d.name, 'PC (new)');
+  assert.strictEqual(hub.store.folder(folderId).deviceId, d.id);
+  assert.strictEqual(t.deviceId, d.id);
+  assert.strictEqual(devices.authRunner({ headers: { authorization: 'Bearer ' + first.token } }), null);
+  assert.strictEqual(devices.authRunner({ headers: { authorization: 'Bearer ' + again.json.token } }).id, d.id);
+  // new tasks on its folders work again
+  assert.strictEqual((await newTask(boardId, 'after')).status, 200);
+  // an unknown deviceId pairs as a new device
+  const other = await pair({ name: 'X', deviceId: 'd_unknown' });
+  assert.notStrictEqual(other.json.deviceId, 'd_unknown');
+});
+
+test('removing a device stops its doing and paused tasks, so its folder can be deleted', async () => {
+  const d = await pairDevice('Laptop');
+  const { boardId, folderId } = setup(d);
+  const doing = hub.store.task((await newTask(boardId, 'a')).json.task.id);
+  const paused = hub.store.task((await newTask(boardId, 'b')).json.task.id);
+  const queued = hub.store.task((await newTask(boardId, 'c')).json.task.id);
+  doing.status = 'doing';
+  paused.status = 'paused';
+  paused.pause = { kind: 'network', until: null, note: 'Reconnecting' };
+  // a paused task blocks the folder delete, like a doing one
+  doing.status = 'review';
+  let r = await hub.fetchJson('/api/folders/' + folderId, { method: 'DELETE', cookie });
+  assert.strictEqual(r.status, 400);
+  doing.status = 'doing';
+  await hub.fetchJson('/api/devices/' + d.id, { method: 'DELETE', cookie });
+  for (const t of [doing, paused]) {
+    assert.strictEqual(t.status, 'failed');
+    assert.strictEqual(t.error, 'Device removed');
+    assert.strictEqual(t.pause, null);
+  }
+  assert.strictEqual(queued.status, 'queue');
+  r = await hub.fetchJson('/api/folders/' + folderId, { method: 'DELETE', cookie });
+  assert.strictEqual(r.status, 200);
+  r = await hub.fetchJson('/api/boards/' + boardId, { method: 'DELETE', cookie });
+  assert.strictEqual(r.status, 200);
+});
+
+test('move-to hands an offline or removed device\'s folders and tasks to another device', async () => {
+  const old = await pairDevice('Old PC');
+  const pc = await pairDevice('PC');
+  const { boardId, folderId } = setup(old);
+  const q = hub.store.task((await newTask(boardId, 'queued')).json.task.id);
+  const running = hub.store.task((await newTask(boardId, 'running')).json.task.id);
+  running.status = 'doing';
+  q.dispatchedAt = Date.now();
+  const move = (from, to) => hub.fetchJson('/api/devices/' + from + '/move-to', { method: 'POST', cookie, body: { targetDeviceId: to } });
+
+  online(old);
+  let r = await move(old.id, pc.id);
+  assert.strictEqual(r.status, 409); // still online
+  old.lastSeenAt = Date.now() - 60e3;
+  assert.strictEqual((await move(old.id, old.id)).status, 400);
+  assert.strictEqual((await move(old.id, 'd_nope')).status, 400);
+  assert.strictEqual((await move('d_nope', pc.id)).status, 404);
+
+  online(pc);
+  r = await move(old.id, pc.id);
+  assert.strictEqual(r.status, 200);
+  assert.deepStrictEqual([r.json.folders, r.json.tasks], [1, 2]);
+  assert.strictEqual(hub.store.folder(folderId).deviceId, pc.id);
+  assert.strictEqual(q.deviceId, pc.id);
+  assert.strictEqual(running.status, 'failed');
+  assert.match(running.error, /^Moved from Old PC\. Click Retry to run it on PC$/);
+  // the queued task goes to its new device right away
+  assert.ok(cmds(pc).some((c) => c.type === 'run' && c.taskId === q.id));
+
+  // a removed device can hand over too
+  await hub.fetchJson('/api/devices/' + pc.id, { method: 'DELETE', cookie });
+  const third = await pairDevice('Laptop');
+  r = await move(pc.id, third.id);
+  assert.strictEqual(r.status, 200);
+  assert.strictEqual(hub.store.folder(folderId).deviceId, third.id);
 });

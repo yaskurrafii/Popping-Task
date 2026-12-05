@@ -30,7 +30,7 @@ async function startTestHub(dataDir, port) {
 const portOf = (hub) => Number(new URL(hub.url).port);
 
 async function pair(hub, name) {
-  const { code } = await (await fetch(hub.url + '/api/devices/pair-code', { method: 'POST' })).json();
+  const { code } = await (await fetch(hub.url + '/api/devices/pair-code', { method: 'POST', headers: { 'Content-Type': 'application/json' } })).json();
   const r = await fetch(hub.url + '/runner/pair', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, name })
   });
@@ -233,7 +233,7 @@ test('removing the device on a real hub triggers onRemoved', async () => {
     });
     client.start();
     await new Promise((r) => setTimeout(r, 100));
-    await fetch(hub.url + '/api/devices/' + paired.deviceId, { method: 'DELETE' });
+    await fetch(hub.url + '/api/devices/' + paired.deviceId, { method: 'DELETE', headers: { 'Content-Type': 'application/json' } });
     await until(() => removed === 1, 8000);
     await client.stop();
   } finally { await hub.close(); }

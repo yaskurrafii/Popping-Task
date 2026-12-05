@@ -103,7 +103,7 @@ test('task.log, task.question and device.status are applied', async () => {
   const t = await makeTask(dev.deviceId);
   await post({ events: [
     { seq: 1, type: 'task.log', taskId: t.id, entry: { kind: 'Tool', text: 'ran it', mono: 'ls' } },
-    { seq: 2, type: 'task.question', taskId: t.id, question: { id: 'q1', question: 'Why?' } },
+    { seq: 2, type: 'task.question', taskId: t.id, question: { id: 'q1', text: 'Why?' } },
     { seq: 3, type: 'device.status', claudeOk: true, limit: null, maxConcurrent: 3, running: 1 }
   ] });
   const last = t.log[t.log.length - 1];
@@ -129,7 +129,7 @@ test('events for a task owned by another device are ignored', async () => {
 
 test('runner queue endpoints reject missing or removed tokens with 401', async () => {
   assert.strictEqual((await fetch(hub.url + '/runner/commands')).status, 401);
-  assert.strictEqual((await fetch(hub.url + '/runner/events', { method: 'POST', body: '{}' })).status, 401);
+  assert.strictEqual((await fetch(hub.url + '/runner/events', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, 401);
   await hub.fetchJson('/api/devices/' + dev.deviceId, { method: 'DELETE', cookie });
   assert.strictEqual((await fetch(hub.url + '/runner/commands', { headers: auth })).status, 401);
 });

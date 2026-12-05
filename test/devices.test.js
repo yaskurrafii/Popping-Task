@@ -88,7 +88,7 @@ test('device name defaults to "Device N" when empty, max 40 chars', async () => 
 test('GET /api/devices reports online within 30 s of last contact', async () => {
   const { token, deviceId } = (await pair((await pairCode()).code, 'A')).json;
   let d = (await hub.fetchJson('/api/devices', { cookie })).json[0];
-  assert.deepStrictEqual(d, { id: deviceId, name: 'A', online: false, lastSeenAt: null, running: 0, claudeOk: null, limit: null });
+  assert.deepStrictEqual(d, { id: deviceId, name: 'A', online: false, lastSeenAt: null, maxConcurrent: 2, running: 0, claudeOk: null, limit: null });
   devices.authRunner(bearer(token));
   d = (await hub.fetchJson('/api/devices', { cookie })).json[0];
   assert.strictEqual(d.online, true);

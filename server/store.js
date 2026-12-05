@@ -17,11 +17,20 @@ function load(dataDir) {
   clearTimeout(saveTimer);
   DATA_DIR = dataDir || path.join(__dirname, '..', 'data');
   FILE = path.join(DATA_DIR, 'db.json');
-  try {
-    db = JSON.parse(fs.readFileSync(FILE, 'utf8'));
-  } catch (e) {
-    if (e.code !== 'ENOENT') console.error('[store] could not read db.json, starting fresh:', e.message);
-    db = {};
+  db = readDb(FILE);
+  if (db === 'missing') db = {};
+  else if (db === 'bad') {
+    // Keep the unreadable file for inspection and fall back to the copy of the last good save.
+    const aside = FILE + '.corrupt-' + Date.now();
+    try { fs.renameSync(FILE, aside); } catch (e) { /* leave it */ }
+    const bak = readDb(FILE + '.bak');
+    if (bak === 'missing' || bak === 'bad') {
+      console.error('[store] db.json could not be read (kept as ' + path.basename(aside) + ') and there is no usable db.json.bak. Starting with an empty board.');
+      db = {};
+    } else {
+      console.error('[store] db.json could not be read (kept as ' + path.basename(aside) + '). Restored the last good copy from db.json.bak.');
+      db = bak;
+    }
   }
   db.nextTask = db.nextTask || 1;
   db.folders = db.folders || [];
@@ -31,11 +40,42 @@ function load(dataDir) {
   return db;
 }
 
+// The parsed object, or 'missing' / 'bad'.
+function readDb(file) {
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch (e) {
+    if (e.code === 'ENOENT') return 'missing';
+    console.error('[store] could not read ' + path.basename(file) + ':', e.message);
+    return 'bad';
+  }
+  try {
+    const v = JSON.parse(text);
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : 'bad';
+  } catch (e) {
+    return 'bad';
+  }
+}
+
+// Write and fsync, so the bytes are on disk before anything depends on them.
+function writeSynced(file, data) {
+  const fd = fs.openSync(file, 'w');
+  try {
+    fs.writeSync(fd, data);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// db.json is replaced atomically (tmp + rename). db.json.bak gets the same content first, so after a
+// power cut at least one of the two is whole.
 function flush() {
   clearTimeout(saveTimer);
   fs.mkdirSync(DATA_DIR, { recursive: true });
+  const data = JSON.stringify(db, null, 2);
   const tmp = FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(db, null, 2));
+  writeSynced(tmp, data);
+  writeSynced(FILE + '.bak', data);
   fs.renameSync(tmp, FILE);
 }
 

@@ -8,7 +8,6 @@ const ICON = {
   folder: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#2F5BEA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
   x: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>',
   plus: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
-  arrow: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>',
   list: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>',
   warn: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>',
   q: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg>',
@@ -19,7 +18,8 @@ const AVATARS = [['#E4EAFC', '#1C3A9E'], ['#FBEBDF', '#8A3B10'], ['#E3F3E8', '#1
 const COLUMNS = [
   { key: 'queue', label: 'Queued', short: 'Queued', dot: '#8A8E96' },
   { key: 'doing', label: 'Agent working', short: 'Working', dot: '#2F5BEA' },
-  { key: 'review', label: 'Needs your review', short: 'Review', dot: '#C2581F' },
+  // Purple = "your turn" (same as questions); orange stays reserved for "may be stuck".
+  { key: 'review', label: 'Needs your review', short: 'Review', dot: '#8E4FB0' },
   { key: 'done', label: 'Done', short: 'Done', dot: '#23894A' }
 ];
 const STATUS = {
@@ -295,7 +295,11 @@ function renderColumns() {
   $('#columns').dataset.tab = ui.tab;
   $('#columns').innerHTML = COLUMNS.map((c) => {
     let list = tasks.filter((t) => columnOf(t) === c.key);
-    list = c.key === 'done' ? list.sort((x, y) => (y.doneAt || 0) - (x.doneAt || 0)) : list.sort((x, y) => x.createdAt - y.createdAt);
+    // In "Agent working", what needs the owner comes first: questions, then stops, then live work.
+    const rank = { ask: 0, failed: 1, stuck: 2, offline: 3, live: 4, starting: 4, paused: 5 };
+    list = c.key === 'done' ? list.sort((x, y) => (y.doneAt || 0) - (x.doneAt || 0))
+      : c.key === 'doing' ? list.sort((x, y) => ((rank[health(x)] ?? 9) - (rank[health(y)] ?? 9)) || x.createdAt - y.createdAt)
+      : list.sort((x, y) => x.createdAt - y.createdAt);
     return '<div class="column' + (c.key === ui.tab ? ' current' : '') + '"><div class="col-head"><span class="dot" style="background:' + c.dot + '"></span><h2>' + c.label + '</h2><span class="n">' + list.length + '</span></div>' +
       (list.length ? list.map(card).join('') : '<p class="empty-col">No tasks yet</p>') + '</div>';
   }).join('');
@@ -349,19 +353,27 @@ function card(t) {
 
   let action = '';
   const lk = lockAttr(t);
-  if (t.status === 'queue') action = '<button type="button" class="link-btn" data-action="task-start" data-id="' + t.id + '"' + lk + '>Start' + ICON.arrow + '</button>';
-  if (t.status === 'review') action = '<button type="button" class="link-btn" data-action="task-approve" data-id="' + t.id + '"' + lk + '>Approve' + ICON.arrow + '</button>';
-  if (t.status === 'failed') action = '<button type="button" class="link-btn" data-action="task-retry" data-id="' + t.id + '"' + lk + '>Retry' + ICON.arrow + '</button>';
-  if (t.status === 'paused' && t.pause && t.pause.kind === 'limit') action = '<button type="button" class="link-btn" data-action="task-resume" data-id="' + t.id + '"' + lk + '>Resume now' + ICON.arrow + '</button>';
+  if (t.status === 'queue') action = '<button type="button" class="link-btn" data-action="task-start" data-id="' + t.id + '"' + lk + '>Start</button>';
+  if (t.status === 'review') action = '<button type="button" class="link-btn" data-action="task-approve" data-id="' + t.id + '"' + lk + '>Approve</button>';
+  if (t.status === 'failed') action = '<button type="button" class="link-btn" data-action="task-retry" data-id="' + t.id + '"' + lk + '>Retry</button>';
+  if (t.status === 'paused' && t.pause && t.pause.kind === 'limit') action = '<button type="button" class="link-btn" data-action="task-resume" data-id="' + t.id + '"' + lk + '>Resume now</button>';
 
   const cls = h === 'ask' ? ' ask' : h === 'stuck' ? ' stuck' : h === 'failed' ? ' failed' : h === 'paused' ? ' paused' : '';
   return '<article class="card' + cls + '">' +
     '<button type="button" class="card-main" data-action="open-task" data-id="' + t.id + '" aria-haspopup="dialog" aria-label="Open activity for ' + esc(t.key + ': ' + t.title) + '">' +
     '<span class="card-top"><span class="card-title">' + esc(t.title) + '</span><span class="card-key">' + esc(t.key) + '</span></span>' +
     (t.waiting && h !== 'offline' ? '<span class="card-wait">' + esc(t.waiting) + '</span>' : '') +
-    '<span class="chip-row" style="gap:4px"><span class="tag agent">Claude Code' + (t.model && t.model !== 'default' ? ' · ' + esc(t.model) : '') + '</span>' + folderTags(t) + '</span>' +
+    '<span class="chip-row" style="gap:4px">' + modelTag(t) + folderTags(t) + '</span>' +
     box + (note ? '<span class="card-note">' + esc(note) + '</span>' : '') + '</button>' +
-    '<div class="card-foot"><span class="steps">' + ICON.list + (t.log || []).length + ' steps</span>' + action + '</div></article>';
+    '<div class="card-foot"><span class="steps">' + ICON.list + updates((t.log || []).length) + '</span>' + action + '</div></article>';
+}
+
+// Every task runs on Claude Code, so only a non-default model is worth a tag.
+function modelTag(t) {
+  return t.model && t.model !== 'default' ? '<span class="tag agent">' + esc(t.model[0].toUpperCase() + t.model.slice(1)) + '</span>' : '';
+}
+function updates(n) {
+  return n + (n === 1 ? ' update' : ' updates');
 }
 
 // ---------- board modal ----------
@@ -448,7 +460,7 @@ function renderTaskModal() {
   const lk = lockAttr(t);
   const lkOn = !!blocked(t);
   const lkTitle = blocked(t) || '';
-  $('#tm-folders').innerHTML = '<span class="tag agent">Claude Code' + (t.model && t.model !== 'default' ? ' · ' + esc(t.model) : '') + '</span>' + folderTags(t) +
+  $('#tm-folders').innerHTML = modelTag(t) + folderTags(t) +
     (t.branch ? '<span class="tag" style="font-family:var(--mono)">' + esc(t.branch) + '</span>' : '');
 
   // question
@@ -459,7 +471,7 @@ function renderTaskModal() {
     $('#tm-q-text').textContent = q.text;
     $('#tm-q-why').textContent = q.why || '';
     $('#tm-q-why').hidden = !q.why;
-    const optsHtml = (Array.isArray(q.options) ? q.options : []).map((o, i) => '<button type="button" class="q-option" data-action="answer-option" data-i="' + i + '"><span class="ask-c">' + ICON.arrow + '</span>' + esc(o) + '</button>').join('');
+    const optsHtml = (Array.isArray(q.options) ? q.options : []).map((o, i) => '<button type="button" class="q-option" data-action="answer-option" data-i="' + i + '">' + esc(o) + '</button>').join('');
     if ($('#tm-q-options').dataset.qid !== q.id) {
       $('#tm-q-options').innerHTML = optsHtml;
       $('#tm-q-options').dataset.qid = q.id;
@@ -541,7 +553,7 @@ function renderTaskModal() {
 
   // log
   const log = (t.log || []).slice().reverse();
-  $('#tm-log-title').textContent = 'Activity log · ' + log.length + ' steps';
+  $('#tm-log-title').textContent = 'Activity log · ' + updates(log.length);
   $('#tm-log').innerHTML = log.map((e) => {
     const k = KIND[e.kind] || KIND.Read;
     return '<li class="ev"><div class="ev-rail"><span class="ev-dot" style="border-color:' + k[2] + '"></span><span class="ev-line"></span></div><div class="ev-body">' +

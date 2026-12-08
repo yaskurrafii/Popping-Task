@@ -80,6 +80,7 @@ function inTurn(key, signal, add) {
   return new Promise((resolve, reject) => {
     const leave = () => { if (!begun) reject(stopped()); };
     if (signal) signal.addEventListener('abort', leave, { once: true });
+    if (signal && signal.aborted) leave(); // the event does not come again
     run.then(resolve, reject);
   });
 }
@@ -99,7 +100,7 @@ async function addWorktree(repoRoot, wtPath, branch, { signal, limit = ADD_LIMIT
     } catch (e) {
       if (!stop.signal.aborted) throw e;
       await dropWorktree(repoRoot, wtPath, path.join(common, 'refs', 'heads', branch + '.lock'));
-      if (late) throw new Error('Creating the working copy took more than ' + Math.round(limit / 60000) + ' minutes, so it was stopped. The likely cause is a post-checkout hook in ' + repoRoot + ' that does not end.');
+      if (late) throw new Error('Creating the working copy took more than ' + Math.round(limit / 60000) + ' minutes, so it was stopped. The likely cause is a post-checkout hook that does not end, or a very large repo: ' + repoRoot);
       throw e;
     } finally {
       clearTimeout(timer);

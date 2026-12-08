@@ -476,6 +476,23 @@ for (const type of ['delete', 'release']) {
   });
 }
 
+for (const type of ['delete', 'requeue']) {
+  test('run and ' + type + ' that arrive together do not wait for another task whose checkout hook hangs', async () => {
+    const hook = hangingHook();
+    const other = await newTask('Hangs');
+    await until(() => other.status === 'doing' && hook.started() === 1);
+    const task = { id: 't_x', key: 'T-7', title: 'Job', folderIds: ['f_1'], folders: [{ id: 'f_1', name: 'app', path: repoDir() }] };
+    const payload = { task };
+    hub.store.db.commands[device.id].push({ id: 'c_run', type: 'run', taskId: 't_x', payload });
+    devices.enqueue(device.id, { type, taskId: 't_x', payload });
+    await until(() => !hub.store.db.commands[device.id].some((c) => c.taskId === 't_x'));
+    assert.ok(runner.agent.isRunning(other.id), 'the other one still hangs');
+    assert.strictEqual(hook.started(), 1);
+    if (type === 'delete') assert.ok(runner.store.isDeleted('t_x'));
+    else assert.deepStrictEqual([runner.store.task('t_x').status, runner.store.task('t_x').hold], ['queue', true]);
+  });
+}
+
 test('stop with a hanging checkout and a task that waits for its turn: the second checkout never runs', async () => {
   const hook = hangingHook();
   const [one, two] = [await newTask('One'), await newTask('Two')];

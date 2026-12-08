@@ -9,7 +9,7 @@ const SEND_TIMEOUT_MS = 30000;
 class RemovedError extends Error {}
 
 // onRefused is called at once when the hub refuses the token, onRemoved after that. A handled command
-/// is acked once whenSaved() resolves: the hub then forgets it, so its result must be on disk. onArrived gets
+// is acked once whenSaved() resolves: the hub then forgets it, so its result must be on disk. onArrived gets
 // each command at once, onCommand when the earlier commands for the same task have been handled.
 function create({ cfg, outbox, onCommand, onArrived = () => {}, onRemoved, onRefused = () => {}, whenSaved = () => outbox.files.saved(), pollWait = 25, backoff = [1000, 2000, 5000, 10000], log = console.log, error = console.error }) {
   const base = String(cfg.hubUrl).replace(/\/+$/, '');

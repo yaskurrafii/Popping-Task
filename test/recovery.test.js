@@ -267,3 +267,13 @@ test('agent.start throwing marks the task failed with the reason', async () => {
   assert.strictEqual(t.status, 'failed');
   assert.strictEqual(t.error, 'Could not resume after a restart: boom');
 });
+
+test('a login check that cannot be run does not undo the start', async () => {
+  runner = await startRunner({
+    dir: runnerDir(),
+    cfg: { hubUrl: hub.url, token: paired.token, deviceId: paired.deviceId, maxConcurrent: 1, allowedRoots: [], claude: { bin: 5 } },
+    pollWait: 1, backoff: [10, 20], ...silent
+  });
+  await until(() => devices.isOnline(device));
+  assert.strictEqual(device.claudeOk, null);
+});

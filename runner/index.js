@@ -56,18 +56,20 @@ async function startRunner({ cfg, dir = DIR, onRemoved, clock, netCheck, legacyW
   const unlock = await lock.take(dataDir);
   let asks = null;
   let pauser = null;
-  let outbox, store, agent;
+  let outbox, store, agent, commands;
   try {
     outbox = outboxLib.create(path.join(dataDir, 'outbox.json'), { error: clientOpts.error });
     store = localstore.create(dataDir, outbox);
     agent = agentLib.create(Object.assign({ cfg, store, tpDir: path.join(dir, '.taskpilot'), workspace, clock }, legacyWorktrees ? { legacyWorktrees } : {}));
     pauser = recovery.createPauser({ store, agent, cfg, outbox, clock, netCheck });
     agent.setPauser(pauser);
+    commands = commandsLib.create({ cfg, store, agent, outbox, dataDir, workspace, pauser });
     asks = await askserver.start(agent);
     agent.setAskServer(asks);
     pairing.check({ dataDir, token: cfg.token, store, agent, group: outbox.files });
+    // Last: it resumes agents, so nothing that can fail (a locked file) may come after it.
     await recovery.recover({ store, agent, cfg, outbox, pauser, error: clientOpts.error });
-    return wire({ cfg, dataDir, workspace, outbox, store, agent, pauser, asks, onRemoved, clientOpts, unlock });
+    return wire({ cfg, outbox, store, agent, commands, pauser, asks, onRemoved, clientOpts, unlock });
   } catch (e) {
     if (pauser) pauser.stop();
     if (agent) await agent.shutdown().catch(() => {});
@@ -84,8 +86,7 @@ async function closeFiles(outbox) {
   outbox.files.close();
 }
 
-function wire({ cfg, dataDir, workspace, outbox, store, agent, pauser, asks, onRemoved, clientOpts, unlock }) {
-  const commands = commandsLib.create({ cfg, store, agent, outbox, dataDir, workspace, pauser });
+function wire({ cfg, outbox, store, agent, commands, pauser, asks, onRemoved, clientOpts, unlock }) {
   const client = hubclient.create(Object.assign({
     cfg,
     outbox,

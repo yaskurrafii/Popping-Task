@@ -198,3 +198,13 @@ test('/runner/events writes db.json before it acknowledges the events', async ()
     assert.strictEqual(disk.devices[0].lastSeq, 1);
   } finally { await hub.close(); }
 });
+
+test('files that can hold the device token or a GitHub token are ignored by git and left out of the Docker image', () => {
+  const root = path.join(__dirname, '..');
+  const secret = ['.env', 'runner/config.json', 'runner/config.json.tmp', 'runner/config.json.corrupt-1765170000000', 'runner/data/outbox.json.tmp', 'runner/.taskpilot/mcp/T-1.json'];
+  const out = require('child_process').spawnSync('git', ['check-ignore', '--no-index', ...secret], { cwd: root, windowsHide: true }).stdout.toString();
+  assert.deepStrictEqual(out.trim().split(/\r?\n/), secret);
+  const docker = fs.readFileSync(path.join(root, '.dockerignore'), 'utf8').split(/\r?\n/).map((l) => l.trim());
+  assert.ok(docker.some((l) => /^\/?runner\/?$/.test(l)), docker.join(' | '));
+  assert.ok(!docker.some((l) => /^!.*runner/.test(l)));
+});

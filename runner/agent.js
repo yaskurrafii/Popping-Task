@@ -9,7 +9,7 @@ const github = require('./github');
 const folderRules = require('./folders');
 const limits = require('./limits');
 const files = require('./files');
-const { marked, killTree, hasExited } = require('./proc');
+const { marked, killTree } = require('./proc');
 
 const DEFAULT_TOOLS = ['Read', 'Edit', 'Write', 'MultiEdit', 'Glob', 'Grep', 'LS', 'TodoWrite', 'NotebookEdit', 'Bash', 'mcp__taskpilot__ask_user'];
 // Taskpilot owns commits, pushes and branches, so the agent may not do these.
@@ -364,13 +364,6 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
       run.markExited();
       cancelQuestion(t);
       onExit(t, run, code, err).catch((e) => fail(t, e.message));
-    };
-    // A process the agent left behind can keep its output open. Once the agent itself is gone and was
-    // asked to stop, do not wait for that forever.
-    run.giveUp = () => {
-      child.stdout.destroy();
-      child.stderr.destroy();
-      done(null, null);
     };
     child.on('error', (e) => done(null, e));
     child.on('close', (code) => done(code, null));
@@ -823,19 +816,12 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
   // that nothing of this runner writes to a worktree or a file any more. Worktrees stay on disk.
   function shutdown() {
     closing = true;
-    return Promise.all(Array.from(runs, async ([id, run]) => {
+    return Promise.all(Array.from(runs, ([id, run]) => {
       // A task that is being deleted or moved to the queue still is.
       const keep = run.stopReason === 'delete' || run.stopReason === 'requeue';
       stop({ id }, keep ? run.stopReason : 'shutdown');
       if (run.abort) run.abort.abort();
-      if (!run.child) return run.exited;
-      const timer = setInterval(() => {
-        if (!hasExited(run.child)) return;
-        clearInterval(timer);
-        setTimeout(run.giveUp, KILL_WAIT_MS).unref();
-      }, 100);
-      await run.exited;
-      clearInterval(timer);
+      return run.exited;
     }));
   }
 

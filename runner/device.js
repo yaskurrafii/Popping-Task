@@ -3,6 +3,7 @@
 // serves the setup page ("setup"); with one the runner works for the hub ("running"). Pairing and a
 // removal on the hub move it between the two; the process and the page stay up.
 const path = require('path');
+const { setTimeout: sleep } = require('timers/promises');
 const config = require('./config');
 const files = require('./files');
 const localui = require('./localui');
@@ -12,7 +13,10 @@ const { REMOVED_MESSAGE } = require('./hubclient');
 const WEB_DIR = path.join(__dirname, '..', 'web');
 const PAIR_TIMEOUT_MS = 30000;
 const SAVE_WAIT_MS = 5000;
-const RETRY_START_MS = 2000;
+// Between attempts to start the runner: doubles from the first to the last.
+const RETRY_START_MS = 1000;
+const RETRY_START_MAX_MS = 30000;
+const PAIR_RETRIES = 3; // after 1, 2 and 4 s; then the setup page gets the error
 const EXIT_WAIT_MS = 20000;
 
 // Trade the hub password for a device token. The saved deviceId brings back the same device.
@@ -56,6 +60,7 @@ async function start({ dir, cfg, webDir = WEB_DIR, port, signal, ...runnerOpts }
   let current = null; // {token, runner}: the runner and the token it was started for
   let changes = Promise.resolve(); // runner stops and starts, one at a time
   let retryTimer = null;
+  let retryMs = RETRY_START_MS;
   let stopping = null;
   const quit = new AbortController();
   const group = files.create({ error });
@@ -73,12 +78,11 @@ async function start({ dir, cfg, webDir = WEB_DIR, port, signal, ...runnerOpts }
         await current.runner.stop();
         current = null;
       }
-      await files.retryLocked(async () => {
-        const token = wanted();
-        if (current || !token) return;
-        const runner = await runnerLib.startRunner({ ...runnerOpts, cfg, dir, onRefused: () => unpair(token) });
-        current = { token, runner };
-      });
+      const token = wanted();
+      if (current || !token) return;
+      const runner = await runnerLib.startRunner({ ...runnerOpts, cfg, dir, onRefused: () => unpair(token) });
+      current = { token, runner };
+      retryMs = RETRY_START_MS;
     });
     changes = run.catch(() => {});
     return run;
@@ -90,7 +94,8 @@ async function start({ dir, cfg, webDir = WEB_DIR, port, signal, ...runnerOpts }
     if (quit.signal.aborted || !cfg.token) return;
     error('[device] the runner could not start, trying again: ' + e.message);
     clearTimeout(retryTimer);
-    retryTimer = setTimeout(() => syncRunner().catch(startLater), RETRY_START_MS);
+    retryTimer = setTimeout(() => syncRunner().catch(startLater), retryMs);
+    retryMs = Math.min(retryMs * 2, RETRY_START_MAX_MS);
   }
 
   // The hub no longer accepts `token`. The runner and the page both report this, so only the first
@@ -103,13 +108,23 @@ async function start({ dir, cfg, webDir = WEB_DIR, port, signal, ...runnerOpts }
     syncRunner().catch(startLater);
   }
 
+  // After pairing: a file that is locked for a moment is not worth an error on the setup page.
+  async function startPaired() {
+    for (let n = 0; ; n++) {
+      try { return await syncRunner(); } catch (e) {
+        if (!files.isLocked(e) || n === PAIR_RETRIES) throw e;
+      }
+      await sleep(RETRY_START_MS * 2 ** n, undefined, { signal: quit.signal }).catch(() => {}); // stop() ends the wait
+    }
+  }
+
   async function onPair({ hubUrl, password, name }) {
     const { token, deviceId } = await pairLogin({ hubUrl, password, name, deviceId: cfg.deviceId, signal: quit.signal });
     Object.assign(cfg, { hubUrl, deviceName: name, token, deviceId });
     try {
       saveConfig();
       if (!(await group.saved(SAVE_WAIT_MS))) throw new Error('Could not save config.json: ' + group.problem.message);
-      await syncRunner();
+      await startPaired();
     } catch (e) {
       unpair(token);
       throw e;

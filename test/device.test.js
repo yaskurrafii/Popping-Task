@@ -637,6 +637,63 @@ test('the token is cleared as soon as the runner is refused, also when its agent
   await assertSetup(app);
 });
 
+// Starts a process that outlives its parent, keeps the parent's output open and cannot be found by
+// its parent id. The cleanup ends it.
+function leaveBehind() {
+  const pidFile = path.join(base, 'left.pid');
+  const file = path.join(base, 'leave-behind.js');
+  fs.writeFileSync(file, "const c = require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { detached: true, windowsHide: true, stdio: ['ignore', 'inherit', 'inherit'] });\n" +
+    'require(\'fs\').writeFileSync(' + JSON.stringify(pidFile) + ', String(c.pid)); c.unref();\n');
+  cleanup.push(() => { try { process.kill(Number(fs.readFileSync(pidFile, 'utf8'))); } catch (e) { /* not started or gone */ } });
+  const alive = () => { try { return process.kill(Number(fs.readFileSync(pidFile, 'utf8')), 0); } catch (e) { return false; } };
+  return { file, started: () => fs.existsSync(pidFile), alive };
+}
+
+test('a process left behind by a commit hook does not hold up pairing again, and the old finish does nothing more', async () => {
+  const r = repoWithSlowHook('unused');
+  const left = leaveBehind();
+  const slash = (p) => p.split(path.sep).join('/');
+  const hook = path.join(r.repo, '.git', 'hooks', 'pre-commit');
+  fs.writeFileSync(hook, '#!/bin/sh\n"' + slash(process.execPath) + '" "' + slash(left.file) + '"\nsleep 40\n', { mode: 0o755 });
+  fakeClaude([{ write: { file: 'hello.txt', text: 'hi' } }, RESULT, { exit: 0 }]);
+  const app = await start();
+  await pairOk(app);
+  await until(online);
+  const task = await sendTask(app, r.repo);
+  await until(left.started);
+  await removeOnHub(saved().deviceId);
+  await until(() => app.state() === 'setup');
+  const from = Date.now();
+  await pairOk(app);
+  assert.ok(Date.now() - from < 18000, 'took ' + (Date.now() - from) + ' ms');
+  assert.ok(left.alive(), 'the process was really left behind');
+  const before = localTasks();
+  await new Promise((done) => setTimeout(done, 2000));
+  assert.deepStrictEqual(localTasks(), before);
+  assert.deepStrictEqual([task.status, task.error], ['failed', 'Device removed']);
+  assert.strictEqual(r.git('rev-list', '--count', 'main..taskpilot/t-1-say-hi'), '0');
+  assert.strictEqual(r.pushed(), '');
+});
+
+test('a process left behind by an agent does not hold up pairing again', async () => {
+  const { repo } = makeRepo();
+  const left = leaveBehind();
+  const claude = path.join(base, 'claude.js');
+  fs.writeFileSync(claude, "if (process.argv[2] === 'auth') console.log('{\"loggedIn\": true}'); else { require('child_process').spawnSync(process.execPath, [" + JSON.stringify(left.file) + "], { stdio: 'inherit', windowsHide: true }); setTimeout(() => {}, 60000); }");
+  config.save(dir, Object.assign(saved(), { claude: { bin: process.execPath, prefixArgs: [claude] } }));
+  const app = await start();
+  await pairOk(app);
+  await until(online);
+  await sendTask(app, repo);
+  await until(left.started);
+  await removeOnHub(saved().deviceId);
+  await until(() => app.state() === 'setup');
+  const from = Date.now();
+  await pairOk(app);
+  assert.ok(Date.now() - from < 18000, 'took ' + (Date.now() - from) + ' ms');
+  assert.ok(left.alive(), 'the process was really left behind');
+});
+
 // ---------- removing a device stops its work ----------
 
 // Local tasks as a runner left them when it was cut off.
@@ -724,20 +781,30 @@ test('a locked outbox.json does not end the app; no event is sent before it is o
   assert.strictEqual(localTasks()[0].status, 'done');
 });
 
-for (const name of ['outbox.json', 'tasks.json']) {
-  test('a ' + name + ' that cannot be read at log-on: the app stays up, starts the runner later and keeps the data', WINDOWS, async () => {
+for (const name of ['outbox.json', 'tasks.json', 'handled.json', 'pairing.json']) {
+  test('a ' + name + ' that cannot be read at log-on: the app stays up, starts the runner later, keeps the data and resumes the agent once', WINDOWS, async (t) => {
+    const { repo } = makeRepo();
+    fakeClaude([{ sleep: 60000 }]);
+    process.env.FAKE_CLAUDE_ARGV_LOG = path.join(base, 'argv.log');
+    const resumes = () => fs.readFileSync(process.env.FAKE_CLAUDE_ARGV_LOG, 'utf8').split('\n').filter((l) => l.includes('"--resume"')).length;
     let app = await start();
     await pairOk(app);
+    await until(online);
+    const task = await sendTask(app, repo);
+    await until(() => localTasks().some((x) => x.sessionId));
     await app.stop();
-    seedTasks();
     const file = path.join(dir, 'data', 'outbox.json');
     const outbox = JSON.parse(fs.readFileSync(file, 'utf8'));
     outbox.events = [{ type: 'device.status', maxConcurrent: 7, seq: outbox.nextSeq++ }];
     fs.writeFileSync(file, JSON.stringify(outbox));
     const release = await holdFile(path.join(dir, 'data', name), 'None');
     cleanup.push(release);
+    const started = spyRunners(t);
     app = await start();
     assert.strictEqual(app.state(), 'setup');
+    await new Promise((r) => setTimeout(r, 5000));
+    assert.strictEqual(resumes(), 0, 'no agent starts before every file could be read');
+    assert.ok(started.length <= 4, started.length + ' starts');
     assert.strictEqual((await call(app, '/local/status')).json.paired, true);
     let seen = 0;
     const bus = () => { if (hub.store.db.devices[0].maxConcurrent === 7) seen++; };
@@ -746,7 +813,10 @@ for (const name of ['outbox.json', 'tasks.json']) {
     await release();
     await until(() => app.state() === 'running');
     await until(() => seen);
-    assert.strictEqual(localTasks().length, 5);
+    await until(resumes);
+    await new Promise((r) => setTimeout(r, 1000));
+    assert.strictEqual(resumes(), 1);
+    assert.deepStrictEqual(localTasks().map((x) => [x.id, x.status]), [[task.id, 'doing']]);
   });
 }
 
@@ -845,4 +915,19 @@ test('a runner that cannot start at log-on for another reason is tried again, an
   assert.strictEqual(app.state(), 'setup');
   await until(() => app.state() === 'running');
   assert.strictEqual(calls, 2);
+});
+
+test('a data file that is locked for a moment while pairing does not fail the setup', WINDOWS, async () => {
+  let app = await start();
+  await pairOk(app);
+  await app.stop();
+  config.save(dir, Object.assign(saved(), { token: '' }));
+  app = await start();
+  const release = await holdFile(path.join(dir, 'data', 'outbox.json'), 'None');
+  cleanup.push(release);
+  const pairing = pairOk(app);
+  await new Promise((r) => setTimeout(r, 500));
+  await release();
+  await pairing;
+  assert.strictEqual(app.state(), 'running');
 });

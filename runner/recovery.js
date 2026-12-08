@@ -347,7 +347,7 @@ async function recover({ store, agent, cfg = {}, outbox = null, pauser = null, e
   }
   store.save();
 
-  const loggedIn = cfg.claude ? await claudeLoggedIn(cfg) : null;
+  const loggedIn = cfg.claude ? await claudeLoggedIn(cfg).catch(() => null) : null;
   if (loggedIn === false) error(NOT_LOGGED_IN);
   if (outbox) {
     outbox.push({

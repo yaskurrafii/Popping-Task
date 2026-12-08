@@ -5,7 +5,8 @@ const fs = require('fs');
 const path = require('path');
 const { marked, killTree } = require('./proc');
 
-// opts.signal: when aborted, git and its hooks are killed. The promise settles when they are gone.
+// opts.signal: when aborted, git and its hooks are killed. The promise settles when they are gone
+// (see killTree for a process a hook left behind).
 function git(args, cwd, { signal, ...opts } = {}) {
   return new Promise((resolve, reject) => {
     if (signal && signal.aborted) return reject(new Error('git ' + args[0] + ' was stopped'));

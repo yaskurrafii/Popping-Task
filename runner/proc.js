@@ -9,6 +9,7 @@ const path = require('path');
 
 const MARK = 'TASKPILOT_PROC';
 const AGAIN_MS = 1000;
+const LEFT_BEHIND_MS = 10000;
 const FORCE_AFTER = 5; // attempts with SIGTERM before SIGKILL (not Windows)
 const FIND = 'PATH=/usr/bin; for f in $(grep -lzx "' + MARK + '=$1" /proc/[0-9]*/environ 2>/dev/null); do cat "${f%environ}winpid"; done';
 
@@ -31,11 +32,14 @@ function marked(env = process.env) {
 const hasExited = (child) => child.exitCode !== null || child.signalCode !== null;
 const taskkill = (pid) => run('taskkill', ['/pid', String(pid), '/T', '/F']);
 
-// Tries again until the child is gone and nothing holds its output open any more ('close').
+// Tries again until the child is gone and nothing holds its output open any more ('close'). A process
+// that was left behind and cannot be found may do that forever, so once the child itself has been gone
+// for LEFT_BEHIND_MS its output is closed on this side, which also leads to 'close'.
 function killTree(child, mark) {
   if (!child.pid) return;
   let closed = false;
   let timer = null;
+  let goneAt = null;
   child.once('close', () => { closed = true; clearTimeout(timer); });
   const attempt = async (n) => {
     if (process.platform === 'win32') {
@@ -44,9 +48,15 @@ function killTree(child, mark) {
     } else if (!hasExited(child)) {
       child.kill(n < FORCE_AFTER ? 'SIGTERM' : 'SIGKILL');
     }
+    if (hasExited(child) && goneAt === null) goneAt = Date.now();
+    if (goneAt !== null && Date.now() - goneAt >= LEFT_BEHIND_MS) {
+      child.stdout.destroy();
+      child.stderr.destroy();
+      return;
+    }
     if (!closed) timer = setTimeout(attempt, AGAIN_MS, n + 1);
   };
   attempt(0);
 }
 
-module.exports = { marked, killTree, hasExited };
+module.exports = { marked, killTree };

@@ -21,7 +21,7 @@ function isUnder(child, root) {
 }
 
 function roots(cfg, workspace) {
-  return (cfg.allowedRoots || []).concat(workspace ? [workspace] : []);
+  return (cfg.allowedRoots || []).concat(workspace || []);
 }
 
 // True when `p` is inside an allowed root, both as written and after resolving links.
@@ -39,6 +39,7 @@ function assertAllowed(cfg, workspace, p) {
   if (!allowed(cfg, workspace, p)) throw outsideError(cfg);
 }
 
+// workspace: the folders with cloned repos; new clones go to the first one.
 // Inspect (or clone) a folder for the hub. Returns {name, path, repoRoot, remote, slug, defaultBranch}.
 async function add(cfg, input, { workspace }) {
   input = String(input || '').trim().replace(/^"(.*)"$/, '$1');
@@ -47,7 +48,8 @@ async function add(cfg, input, { workspace }) {
   if (git.isUrl(input)) {
     const slug = git.parseSlug(input);
     const name = (slug ? slug.split('/')[1] : path.basename(input).replace(/\.git$/, '')) || 'repo';
-    dir = path.join(workspace, name);
+    const places = [].concat(workspace).map((w) => path.join(w, name));
+    dir = places.find((p) => fs.existsSync(p)) || places[0];
     const existing = await git.inspect(dir);
     if (!existing.exists) {
       try { await git.clone(input, dir); } catch (e) { throw new Error('Could not clone ' + input + ': ' + e.message); }

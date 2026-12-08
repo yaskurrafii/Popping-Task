@@ -60,6 +60,7 @@ async function main() {
     process.stdout.write((process.env.FAKE_CLAUDE_AUTH || '{"loggedIn": true}') + '\n');
     return;
   }
+  if (process.env.FAKE_CLAUDE_PID_LOG) fs.appendFileSync(process.env.FAKE_CLAUDE_PID_LOG, process.pid + '\n');
   const prompt = await readStdin();
   if (process.env.FAKE_CLAUDE_STDIN_LOG) fs.appendFileSync(process.env.FAKE_CLAUDE_STDIN_LOG, JSON.stringify(prompt) + '\n');
   const script = argv.includes('Reply with OK') && process.env.FAKE_CLAUDE_CHECK

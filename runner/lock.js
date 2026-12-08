@@ -72,4 +72,4 @@ async function take(dataDir) {
   };
 }
 
-module.exports = { take };
+module.exports = { take, running };

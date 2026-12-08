@@ -21,6 +21,7 @@ const NUDGE_MESSAGE =
   'You have not reported any progress for a while. If a command is hanging, stop waiting on it and try another way. ' +
   'Say in one sentence what you were doing, then continue the task.';
 const KILL_WAIT_MS = 10000;
+const EXIT_WAIT_MS = 10000;
 // Task keys come from the hub ('T-' + number) and are used in file paths, so nothing else is accepted.
 const KEY_RE = /^T-\d+$/;
 const validKey = (k) => typeof k === 'string' && KEY_RE.test(k);
@@ -69,9 +70,10 @@ function claudeEnv() {
   return env;
 }
 
-// cfg: runner config; store: localstore; tpDir: worktrees and MCP configs; workspace: cloned repos.
-// clock: timers for the push back-off (tests pass a fake one).
-function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTREES, clock = limits.realClock }) {
+// cfg: runner config; store: localstore; tpDir: worktrees and MCP configs; workspace: folders with
+// cloned repos. legacyWorktrees: folders where earlier versions kept worktrees.
+// clock: timers for the push back-off (tests pass a fake one). exitWait: see settle().
+function create({ cfg, store, tpDir, workspace, legacyWorktrees = [LEGACY_WORKTREES], clock = limits.realClock, exitWait = EXIT_WAIT_MS }) {
   const TP_DIR = tpDir;
   const runs = new Map(); // taskId -> run
   const questions = new Map(); // questionId -> { taskId, answered, answer, waiters }
@@ -188,11 +190,13 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
     return out;
   }
 
-  // A task's worktrees live in <worktrees>/<task key>/, in this runner's .taskpilot or the old
-  // single-process install's, so one task cannot be pointed at another task's checkout.
+  // A task's worktrees live in <worktrees>/<task key>/, in this runner's .taskpilot or an earlier
+  // version's, so one task cannot be pointed at another task's checkout.
+  const keyDirs = (key) => [path.join(TP_DIR, 'worktrees')].concat(legacyWorktrees).map((d) => path.join(d, key));
+
   function ownWorktreePath(p, key) {
     if (typeof p !== 'string' || !p || !validKey(key)) return false;
-    return [path.join(TP_DIR, 'worktrees', key), path.join(legacyWorktrees, key)].some((dir) => {
+    return keyDirs(key).some((dir) => {
       const inside = (x) => folderRules.isUnder(x, dir) || folderRules.isUnder(x, real(dir));
       return inside(path.resolve(p)) && inside(real(p)) && !samePath(path.resolve(p), dir);
     });
@@ -357,12 +361,14 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (d) => { run.stderr = (run.stderr + d).slice(-4000); });
 
-    const done = (code, err) => {
+    const done = async (code, err) => {
       if (run.done) return;
       run.done = true;
+      run.kill = null;
+      cancelQuestion(t);
+      if (!err && !run.result) await settle(run);
       runs.delete(t.id);
       run.markExited();
-      cancelQuestion(t);
       onExit(t, run, code, err).catch((e) => fail(t, e.message));
     };
     child.on('error', (e) => done(null, e));
@@ -370,6 +376,18 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
 
     child.stdin.on('error', () => {});
     child.stdin.end(prompt);
+  }
+
+  // At sign-out or shutdown Windows may end claude or git before this process. What they were doing did
+  // not fail then: the task must stay as it is on disk, and is resumed at the next start. So wait before
+  // recording a failure nobody asked for. The run still counts as running, and stop() ends the wait.
+  async function settle(run) {
+    if (run.stopReason || closing) return;
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, exitWait);
+      run.wake = () => { clearTimeout(timer); resolve(); };
+    });
+    run.wake = null;
   }
 
   async function onExit(t, run, code, err) {
@@ -383,7 +401,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
         return;
     }
     if (err) {
-      return fail(t, err.code === 'ENOENT' ? 'Could not find the claude CLI. Install Claude Code or set claude.bin in runner/config.json.' : err.message);
+      return fail(t, err.code === 'ENOENT' ? 'Could not find the claude CLI. Install Claude Code or set claude.bin in config.json.' : err.message);
     }
     const r = run.result;
     if (r && r.subtype === 'success' && !r.is_error) {
@@ -583,7 +601,11 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
       try {
         await checkWorktree(wt, t.branch);
         await git.clearLocks(wt.path, t.branch); // from a finish that was cut off
-      } catch (e) { return fail(t, e.message); }
+      } catch (e) {
+        await settle(run);
+        checkAbort(run);
+        return fail(t, e.message);
+      }
     }
     checkAbort(run);
     store.log(t, 'Think', 'Agent finished. Committing and pushing the changes…');
@@ -626,6 +648,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
           store.log(t, 'PR', 'Branch is on GitHub. Open the link to create a pull request', { mono: wt.compareUrl });
         }
       } catch (e) {
+        await settle(run);
         checkAbort(run);
         wt.error = e.message;
         store.log(t, 'Error', 'Could not finish ' + wt.label, { mono: e.message });
@@ -672,7 +695,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
     }
     if (!validKey(t.key)) return;
     // Drop the task's now-empty worktree folders and its MCP config.
-    for (const keyDir of [path.join(TP_DIR, 'worktrees', t.key), path.join(legacyWorktrees, t.key)]) {
+    for (const keyDir of keyDirs(t.key)) {
       try { fs.rmdirSync(keyDir); } catch (e) { /* not empty or missing */ }
     }
     try { fs.unlinkSync(path.join(TP_DIR, 'mcp', t.key + '.json')); } catch (e) { /* missing */ }
@@ -832,4 +855,4 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
   };
 }
 
-module.exports = { create, claudeEnv, validKey, badKeyMessage, DEFAULT_TOOLS, BLOCKED_TOOLS };
+module.exports = { create, LEGACY_WORKTREES, claudeEnv, validKey, badKeyMessage, DEFAULT_TOOLS, BLOCKED_TOOLS };

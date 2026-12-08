@@ -36,6 +36,8 @@ async function pairLogin({ hubUrl, password, name, deviceId, signal }) {
   }
   let body = null;
   try { body = JSON.parse(text); } catch (e) { /* not JSON */ }
+  // An earlier hub answers in JSON too, but does not know this path.
+  if (res.status === 404 && body && body.error) throw new Error('Update the hub first');
   if (!res.ok) throw new Error((body && body.error) || 'The hub answered ' + res.status);
   if (!body || !body.token || !body.deviceId) throw new Error('There is no Taskpilot hub at ' + hubUrl);
   return body;

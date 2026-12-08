@@ -3,7 +3,23 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
+const { after } = require('node:test');
+const assert = require('node:assert');
+const home = require('../runner/home');
 const { createHub } = require('../server/index');
+
+// No test may use the real folder of the device app. A test that runs main() or the scripts sets its own
+// TASKPILOT_HOME; one that forgets to ends up in `unset`, and its file fails.
+const realHome = home.folder({ ...process.env, TASKPILOT_HOME: '' });
+const realHomeExisted = fs.existsSync(realHome);
+const unset = path.join(os.tmpdir(), 'taskpilot-home-not-set-' + process.pid);
+process.env.TASKPILOT_HOME = unset;
+after(() => {
+  const used = fs.existsSync(unset);
+  fs.rmSync(unset, { recursive: true, force: true });
+  assert.ok(!used, 'a test ran the app without its own TASKPILOT_HOME');
+  assert.ok(realHomeExisted || !fs.existsSync(realHome), 'a test created ' + realHome);
+});
 
 async function startHub(opts = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'taskpilot-test-'));

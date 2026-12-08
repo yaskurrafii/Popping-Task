@@ -35,7 +35,7 @@ beforeEach(async () => {
 afterEach(async () => {
   while (cleanup.length) await cleanup.pop()();
   await hub.close();
-  for (const k of ['FAKE_CLAUDE_SCRIPT', 'FAKE_CLAUDE_ARGV_LOG', 'GITHUB_TOKEN']) delete process.env[k];
+  for (const k of ['FAKE_CLAUDE_SCRIPT', 'FAKE_CLAUDE_ARGV_LOG', 'FAKE_CLAUDE_PID_LOG', 'GITHUB_TOKEN']) delete process.env[k];
   fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 });
 });
 
@@ -155,6 +155,15 @@ test('wrong password: the page gets "Wrong password" and state stays setup', asy
   await assertSetup(app);
   assert.deepStrictEqual(await hubDevices(), []);
   await pairOk(app);
+});
+
+test('a hub from before password pairing: the page gets "Update the hub first"', async () => {
+  const old = http.createServer((req, res) => { res.writeHead(404, { 'Content-Type': 'application/json' }); res.end('{"error":"Not found"}'); });
+  await new Promise((r) => old.listen(0, '127.0.0.1', r));
+  cleanup.push(() => new Promise((r) => { old.close(r); old.closeAllConnections(); }));
+  const app = await start();
+  const res = await pair(app, { hubUrl: 'http://127.0.0.1:' + old.address().port });
+  assert.deepStrictEqual([res.status, res.json], [400, { error: 'Update the hub first' }]);
 });
 
 test('unreachable hub: the page gets "Cannot reach the hub at <hubUrl>"', async () => {
@@ -449,20 +458,20 @@ test('a saved pairing whose runner cannot start: start fails, frees the port and
   await assert.rejects(fetch('http://127.0.0.1:' + port));
 });
 
-// A copy of the install, so that index.js uses a temp folder for its config and data.
+// A copy of the project, whose app keeps its files in `dir`.
 function install(port) {
   const root = path.join(base, 'my install');
   const own = ['config.json', 'data', 'workspace', '.taskpilot'].map((f) => path.join(ROOT, 'runner', f));
   for (const d of ['runner', 'shared', 'web']) fs.cpSync(path.join(ROOT, d), path.join(root, d), { recursive: true, filter: (f) => !own.includes(f) });
-  dir = path.join(root, 'runner');
+  dir = path.join(base, 'home');
   config.save(dir, { uiPort: port, claude: { bin: process.execPath, prefixArgs: [FAKE] } });
   // Windows cannot send SIGINT to a child, so a message stands in for it.
-  fs.writeFileSync(path.join(root, 'sigint.js'), "process.on('message', () => process.emit('SIGINT')); process.channel.unref();");
+  fs.writeFileSync(path.join(root, 'sigint.js'), "process.on('message', (m) => process.emit(m === 'stop' ? 'SIGINT' : m)); process.channel.unref();");
   return root;
 }
 
 function run(root, args = []) {
-  const child = spawn(process.execPath, ['-r', './sigint.js', 'runner/index.js', ...args], { cwd: root, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+  const child = spawn(process.execPath, ['-r', './sigint.js', 'runner/index.js', ...args], { cwd: root, env: { ...process.env, TASKPILOT_HOME: dir }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
   const p = { child, out: '', code: null };
   for (const s of [child.stdout, child.stderr]) s.on('data', (d) => { p.out += d; });
   p.exited = new Promise((r) => child.on('close', (code) => { p.code = code; r(code); }));
@@ -930,4 +939,110 @@ test('a data file that is locked for a moment while pairing does not fail the se
   await release();
   await pairing;
   assert.strictEqual(app.state(), 'running');
+});
+
+// ---------- sign-out and shutdown of Windows ----------
+
+for (const signal of ['SIGHUP', 'SIGBREAK']) {
+  test(signal + ' stops the app like Ctrl+C', { skip: !os.constants.signals[signal] && 'not on this system' }, async () => {
+    const port = await freePort();
+    const p = run(install(port));
+    await until(() => p.out.includes(String(port)));
+    p.child.send(signal);
+    assert.strictEqual(await p.exited, 0, p.out);
+    assert.match(p.out, /Stopping/);
+  });
+}
+
+// The app as a process of its own with a task at work. Returns the hub's task.
+async function realAppAtWork(root, url, repo) {
+  const p = run(root);
+  await until(() => p.out.includes(url));
+  await pairOk({ url });
+  await until(online);
+  return { p, t: await sendTask({ url }, repo) };
+}
+
+async function kill(p) {
+  p.child.kill('SIGKILL');
+  await p.exited;
+}
+
+test('claude ended and then the app, as at sign-out: the task is resumed at the next start', async () => {
+  const { repo } = makeRepo();
+  const pids = process.env.FAKE_CLAUDE_PID_LOG = path.join(base, 'pids');
+  const agents = () => (fs.existsSync(pids) ? fs.readFileSync(pids, 'utf8').trim().split('\n').map(Number) : []);
+  fakeClaude([{ sleep: 60000 }]);
+  const port = await freePort();
+  const root = install(port);
+  config.save(dir, { ...saved(), allowedRoots: [base] });
+  const { p, t } = await realAppAtWork(root, 'http://127.0.0.1:' + port, repo);
+  await until(() => agents().length === 1 && localTasks()[0].sessionId === 's-1');
+
+  process.kill(agents()[0], 'SIGKILL');
+  await new Promise((r) => setTimeout(r, 2000));
+  assert.strictEqual(localTasks()[0].status, 'doing');
+  await kill(p);
+
+  fakeClaude([RESULT, { exit: 0 }]);
+  run(root);
+  await until(() => t.status === 'review' || t.status === 'failed');
+  assert.strictEqual(t.status, 'review', t.error);
+  assert.strictEqual(agents().length, 2);
+  assert.ok(texts(t).includes('The device restarted. Resuming the agent.'));
+});
+
+test('git ended during a finish and then the app: the finish is done again at the next start', async () => {
+  const { repo, git } = makeRepo();
+  const hook = path.join(repo, '.git', 'hooks', 'pre-commit');
+  const ran = path.join(base, 'hook.log');
+  fs.writeFileSync(hook, '#!/bin/sh\necho x > "' + ran.split(path.sep).join('/') + '"\nexit 1\n', { mode: 0o755 });
+  fakeClaude([{ write: { file: 'hello.txt', text: 'hi' } }, RESULT, { exit: 0 }]);
+  const port = await freePort();
+  const root = install(port);
+  config.save(dir, { ...saved(), allowedRoots: [base] });
+  const { p, t } = await realAppAtWork(root, 'http://127.0.0.1:' + port, repo);
+  await until(() => fs.existsSync(ran));
+  await new Promise((r) => setTimeout(r, 2000));
+  assert.deepStrictEqual([localTasks()[0].status, localTasks()[0].finishing], ['doing', true]);
+  await kill(p);
+
+  fs.rmSync(hook);
+  fakeClaude([{ fail: 'the agent must not run again' }]);
+  run(root);
+  await until(() => t.status === 'review' || t.status === 'failed');
+  assert.strictEqual(git('show', t.branch + ':hello.txt'), 'hi');
+  assert.ok(!texts(t).some((x) => x.startsWith('Could not finish')));
+});
+
+test('a plain crash of claude fails the task after the wait, with its message; stopping or deleting ends the wait', async () => {
+  const { repo } = makeRepo();
+  fakeClaude([{ exit: 3 }]);
+  const app = await start({ exitWait: 1500 });
+  await pairOk(app);
+  await until(online);
+  const t = await sendTask(app, repo);
+  await until(() => { try { return localTasks()[0].sessionId === 's-1'; } catch (e) { return false; } }); // claude exits right after
+  const at = Date.now();
+  assert.strictEqual(t.status, 'doing');
+  await until(() => t.status === 'failed');
+  assert.ok(Date.now() - at > 1000);
+  assert.strictEqual(t.error, 'claude exited with code 3');
+  await app.stop();
+
+  const again = await start({ exitWait: 60000 });
+  await until(online);
+  assert.strictEqual((await call(again, '/api/tasks/' + t.id + '/retry', { method: 'POST', body: {} })).status, 200);
+  await until(() => localTasks()[0].status === 'doing');
+  await new Promise((r) => setTimeout(r, 1500)); // claude has exited by now
+  const stopAt = Date.now();
+  await again.stop();
+  assert.ok(Date.now() - stopAt < 5000);
+  assert.strictEqual(localTasks()[0].status, 'doing');
+
+  const last = await start({ exitWait: 60000 });
+  await until(online);
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.strictEqual((await call(last, '/api/tasks/' + t.id, { method: 'DELETE', body: {} })).status, 200);
+  await until(() => localTasks().length === 0, 5000);
 });

@@ -77,9 +77,25 @@ function load(dir, opts) {
     Object.defineProperty(cfg, 'problem', { value: problem, enumerable: false, configurable: true });
     console.error('[runner] ' + problem);
   } else {
-    Object.assign(cfg, saved);
-    cfg.claude = Object.assign(defaults().claude, saved.claude);
+    merge(cfg, saved);
   }
+  return cfg;
+}
+
+function merge(cfg, saved) {
+  Object.assign(cfg, saved);
+  cfg.claude = Object.assign(defaults().claude, saved.claude);
+}
+
+// load() for the install scripts: a damaged file counts as none, and nothing is written.
+function peek(dir, { envFile }) {
+  const cfg = defaults();
+  let saved = null;
+  try { saved = files.readJson(file(dir)); } catch (e) {
+    if (e.code) throw e;
+  }
+  if (saved === undefined) seedFromEnv(cfg, envFile);
+  else if (saved && typeof saved === 'object' && !Array.isArray(saved)) merge(cfg, saved);
   return cfg;
 }
 
@@ -94,4 +110,4 @@ const toText = (cfg) => JSON.stringify(cfg, null, 2);
 
 function save(dir, cfg) { files.replace(file(dir), toText(cfg)); }
 
-module.exports = { load, open, save, file, toText, defaults };
+module.exports = { load, open, peek, save, file, toText, defaults };

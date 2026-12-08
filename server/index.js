@@ -66,10 +66,11 @@ function str(v, max) {
 
 // ---------- state ----------
 
-function publicState() {
+function publicState(viewer) {
   const db = store.db;
   const now = Date.now();
   return {
+    viewer: viewer || null,
     now,
     folders: db.folders.map((f) => {
       const d = f.deviceId && devices.get(f.deviceId);
@@ -92,14 +93,23 @@ function publicState() {
   };
 }
 
-const clients = new Set();
+const clients = new Map(); // SSE response -> the viewer it was opened by
 let broadcastTimer = null;
 function broadcast() {
   if (broadcastTimer) return;
   broadcastTimer = setTimeout(() => {
     broadcastTimer = null;
-    const data = 'event: state\ndata: ' + JSON.stringify(publicState()) + '\n\n';
-    for (const res of clients) res.write(data);
+    if (!clients.size) return;
+    // The state can be large: stringify it once, then put each distinct viewer in front of it.
+    const state = publicState(null);
+    delete state.viewer;
+    const rest = JSON.stringify(state).slice(1);
+    const byViewer = new Map();
+    for (const [res, viewer] of clients) {
+      const key = JSON.stringify(viewer);
+      if (!byViewer.has(key)) byViewer.set(key, 'event: state\ndata: {"viewer":' + key + ',' + rest + '\n\n');
+      res.write(byViewer.get(key));
+    }
   }, 200);
 }
 store.bus.on('change', broadcast);
@@ -119,6 +129,7 @@ function uniqueFolderName(base) {
 }
 
 let folderTimeoutMs = 180000;
+let hubAuth = null; // the running hub's auth (routes are module-level)
 
 // Ask the device's runner to inspect/clone the folder, then record what it reports.
 async function addFolder(deviceId, input) {
@@ -168,12 +179,12 @@ function getTask(id) {
   return t;
 }
 
-route('GET', /^\/api\/state$/, () => publicState());
+route('GET', /^\/api\/state$/, (req) => publicState(req.viewer));
 
 route('GET', /^\/api\/events$/, (req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
-  res.write('event: state\ndata: ' + JSON.stringify(publicState()) + '\n\n');
-  clients.add(res);
+  res.write('event: state\ndata: ' + JSON.stringify(publicState(req.viewer)) + '\n\n');
+  clients.set(res, req.viewer);
   const ping = setInterval(() => res.write(': ping\n\n'), 20000);
   req.on('close', () => { clearInterval(ping); clients.delete(res); });
   return undefined;
@@ -376,6 +387,16 @@ route('POST', /^\/runner\/pair$/, async (req) => {
   return out;
 });
 
+// Pair with the hub password instead of a code (same rate limit as /api/login).
+route('POST', /^\/runner\/pair-login$/, async (req) => {
+  const body = await readBody(req);
+  if (!hubAuth.passwordSet) throw bad('Set HUB_PASSWORD on the hub first');
+  hubAuth.verify(body.password);
+  const out = devices.register(body.name, body.deviceId);
+  scheduler.migrateOnPair(devices.get(out.deviceId));
+  return out;
+});
+
 route('GET', /^\/runner\/ping$/, (req) => {
   const device = devices.authRunner(req);
   if (!device) throw new HttpError(401, 'Unknown or removed device');
@@ -455,6 +476,18 @@ function checkRequest(req, url, password) {
   }
 }
 
+// Who is calling /api/*. The device header is judged alone (a cookie does not rescue a bad token).
+// Bearer tokens are for /runner/* only. null means not logged in.
+function viewerOf(req, auth) {
+  const token = req.headers['x-taskpilot-device'];
+  if (token !== undefined) {
+    const d = devices.byToken(String(token));
+    if (!d) throw new HttpError(401, 'Unknown or removed device');
+    return { role: 'device', deviceId: d.id };
+  }
+  return auth.check(req) ? { role: 'remote', deviceId: null } : null;
+}
+
 async function createHub(opts) {
   opts = opts || {};
   const dataDir = opts.dataDir;
@@ -464,6 +497,7 @@ async function createHub(opts) {
   if (!isLoopback(host) && !password) throw new Error('Set HUB_PASSWORD before listening on ' + host);
 
   const auth = createAuth(password);
+  hubAuth = auth;
   folderTimeoutMs = opts.folderTimeoutMs || 180000;
 
   const server = http.createServer(async (req, res) => {
@@ -477,10 +511,14 @@ async function createHub(opts) {
         auth.logout(req, res);
         return sendJson(res, 200, { ok: true });
       }
-      if (req.method === 'GET' && url.pathname === '/api/me') {
-        return sendJson(res, 200, { authed: auth.check(req), passwordSet: !!password });
+      if (url.pathname.startsWith('/api/')) {
+        req.viewer = viewerOf(req, auth);
+        if (req.method === 'GET' && url.pathname === '/api/me') {
+          const v = req.viewer;
+          return sendJson(res, 200, { authed: !!v, passwordSet: !!password, role: v ? v.role : null, deviceId: v ? v.deviceId : null });
+        }
+        if (!req.viewer) throw new HttpError(401, 'Log in first');
       }
-      if (url.pathname.startsWith('/api/') && !auth.check(req)) throw new HttpError(401, 'Log in first');
       for (const r of routes) {
         if (r.method !== req.method) continue;
         const m = r.pattern.exec(url.pathname);
@@ -531,7 +569,7 @@ async function createHub(opts) {
       broadcastTimer = null;
       clearFolderWaiters();
       devices.releasePolls();
-      for (const c of clients) c.end();
+      for (const c of clients.keys()) c.end();
       clients.clear();
       await new Promise((resolve) => {
         server.close(() => resolve());

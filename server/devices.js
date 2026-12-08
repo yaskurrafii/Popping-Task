@@ -59,6 +59,12 @@ function pair(code, name, deviceId) {
   }
   codes.delete(code);
   fails = 0;
+  return register(name, deviceId);
+}
+
+// Give a device a new token. A known deviceId keeps its id (and so its folders, boards and tasks)
+// and is no longer removed; otherwise a new device is created.
+function register(name, deviceId) {
   name = typeof name === 'string' ? name.trim().slice(0, 40) : '';
   const token = crypto.randomBytes(32).toString('hex');
   const known = typeof deviceId === 'string' && deviceId ? get(deviceId) : null;
@@ -78,20 +84,25 @@ function pair(code, name, deviceId) {
   return { deviceId: device.id, token };
 }
 
+// The device a token belongs to, else null. Ignores removed devices; does not mark it seen.
+function byToken(token) {
+  if (typeof token !== 'string' || !token) return null;
+  const h = Buffer.from(hash(token));
+  for (const d of list()) {
+    if (d.removed || !d.tokenHash) continue;
+    const dh = Buffer.from(d.tokenHash);
+    if (dh.length === h.length && crypto.timingSafeEqual(dh, h)) return d;
+  }
+  return null;
+}
+
 // Returns the device for a valid Bearer token, else null. Marks it seen.
 function authRunner(req) {
   const m = /^Bearer\s+(\S+)$/i.exec(String((req.headers && req.headers.authorization) || ''));
   if (!m) return null;
-  const h = Buffer.from(hash(m[1]));
-  for (const d of list()) {
-    if (d.removed || !d.tokenHash) continue;
-    const dh = Buffer.from(d.tokenHash);
-    if (dh.length === h.length && crypto.timingSafeEqual(dh, h)) {
-      d.lastSeenAt = now();
-      return d;
-    }
-  }
-  return null;
+  const d = byToken(m[1]);
+  if (d) d.lastSeenAt = now();
+  return d;
 }
 
 function isOnline(device, at) {
@@ -214,4 +225,4 @@ function ack(deviceId, ids) {
   if (keep.length !== q.length) { store.db.commands[deviceId] = keep; store.save(); }
 }
 
-module.exports = { enqueue, pollCommands, releasePolls, ack, setNow, reset, createPairCode, pair, authRunner, isOnline, publicList, remove, moveTo, get };
+module.exports = { enqueue, pollCommands, releasePolls, ack, setNow, reset, createPairCode, pair, register, byToken, authRunner, isOnline, publicList, remove, moveTo, get };

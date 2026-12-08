@@ -9,11 +9,12 @@ async function startHub(opts = {}) {
   const hub = await createHub(Object.assign({ dataDir, password: '' }, opts));
   const password = opts.password || '';
 
-  async function fetchJson(p, { method = 'GET', body, cookie } = {}) {
+  async function fetchJson(p, { method = 'GET', body, cookie, device } = {}) {
     const headers = {};
     // The hub only accepts JSON for state-changing calls, as the web UI sends them.
     if (body !== undefined || method !== 'GET') headers['Content-Type'] = 'application/json';
     if (cookie) headers.Cookie = cookie;
+    if (device) headers['X-Taskpilot-Device'] = device;
     const res = await fetch(hub.url + p, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
     const text = await res.text();
     let json = null;
@@ -27,12 +28,21 @@ async function startHub(opts = {}) {
     return res.headers.get('set-cookie').split(';')[0];
   }
 
+  // Pair a device with a pairing code, as the runner does.
+  async function pairDevice(name) {
+    const cookie = password ? await login() : undefined;
+    const code = (await fetchJson('/api/devices/pair-code', { method: 'POST', cookie })).json.code;
+    const res = await fetchJson('/runner/pair', { method: 'POST', body: { code, name } });
+    if (res.status !== 200) throw new Error('pair failed: ' + res.status);
+    return res.json;
+  }
+
   async function close() {
     await hub.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 
-  return { url: hub.url, store: hub.store, dataDir, close, fetchJson, login };
+  return { url: hub.url, store: hub.store, dataDir, close, fetchJson, login, pairDevice };
 }
 
 module.exports = { startHub };

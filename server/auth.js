@@ -28,7 +28,9 @@ function createAuth(password) {
     COOKIE + '=' + value + '; HttpOnly; SameSite=Lax; Path=/; Max-Age=' + maxAge + (secure(req) ? '; Secure' : '');
 
   return {
-    login(req, res, body) {
+    passwordSet: !!password,
+    // Throws 401 (wrong) or 429 (too many wrong). Login and pair-login both go through it.
+    verify(given) {
       const now = Date.now();
       fails = fails.filter((at) => now - at < FAIL_WINDOW_MS);
       if (fails.length >= MAX_FAILS) {
@@ -36,13 +38,16 @@ function createAuth(password) {
         err.status = 429;
         throw err;
       }
-      const given = body && typeof body.password === 'string' ? body.password : '';
+      given = typeof given === 'string' ? given : '';
       if (!password || !crypto.timingSafeEqual(digest(given), digest(password))) {
         fails.push(now);
         const err = new Error('Wrong password');
         err.status = 401;
         throw err;
       }
+    },
+    login(req, res, body) {
+      this.verify(body && body.password);
       const token = crypto.randomBytes(32).toString('hex');
       sessions.set(token, Date.now() + MAX_AGE_SEC * 1000);
       res.setHeader('Set-Cookie', cookie(req, token, MAX_AGE_SEC));

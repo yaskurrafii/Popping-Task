@@ -10,7 +10,7 @@ test('no password: /api/state is open', async () => {
     const res = await hub.fetchJson('/api/state');
     assert.strictEqual(res.status, 200);
     const me = await hub.fetchJson('/api/me');
-    assert.deepStrictEqual(me.json, { authed: true, passwordSet: false });
+    assert.deepStrictEqual(me.json, { authed: true, passwordSet: false, role: 'remote', deviceId: null });
   } finally { await hub.close(); }
 });
 
@@ -20,12 +20,12 @@ test('with password: /api/state is 401 until POST /api/login with the right pass
     const denied = await hub.fetchJson('/api/state');
     assert.strictEqual(denied.status, 401);
     assert.deepStrictEqual(denied.json, { error: 'Log in first' });
-    assert.deepStrictEqual((await hub.fetchJson('/api/me')).json, { authed: false, passwordSet: true });
+    assert.deepStrictEqual((await hub.fetchJson('/api/me')).json, { authed: false, passwordSet: true, role: null, deviceId: null });
 
     const cookie = await hub.login();
     assert.match(cookie, /^tp_session=[0-9a-f]{64}$/);
     assert.strictEqual((await hub.fetchJson('/api/state', { cookie })).status, 200);
-    assert.deepStrictEqual((await hub.fetchJson('/api/me', { cookie })).json, { authed: true, passwordSet: true });
+    assert.deepStrictEqual((await hub.fetchJson('/api/me', { cookie })).json, { authed: true, passwordSet: true, role: 'remote', deviceId: null });
 
     await hub.fetchJson('/api/logout', { method: 'POST', cookie });
     assert.strictEqual((await hub.fetchJson('/api/state', { cookie })).status, 401);

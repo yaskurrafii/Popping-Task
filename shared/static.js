@@ -1,5 +1,5 @@
 'use strict';
-// Which file a URL path may name. Used by the hub and by the local page of a device.
+// Which file a URL path may name, and its type. Used by the hub and by the local page of a device.
 const fs = require('fs');
 const path = require('path');
 
@@ -24,4 +24,16 @@ function resolveStatic(root, pathname) {
   }
 }
 
-module.exports = { resolveStatic };
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.webmanifest': 'application/manifest+json',
+  '.ico': 'image/x-icon'
+};
+
+const contentType = (file) => MIME[path.extname(file)] || 'application/octet-stream';
+
+module.exports = { resolveStatic, contentType };

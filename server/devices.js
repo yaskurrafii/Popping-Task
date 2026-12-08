@@ -123,6 +123,7 @@ function remove(id) {
   if (!d) throw httpError(404, 'Device not found');
   d.removed = true;
   d.tokenHash = '';
+  codes.clear(); // whoever has the device may have seen one
   const w = waiters.get(id);
   if (w) for (const p of Array.from(w)) finishPoll(id, p, []);
   if (store.db.commands) delete store.db.commands[id];

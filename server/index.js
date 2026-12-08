@@ -4,8 +4,15 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 
+const { readEnv } = require('../shared/env');
+
 const ROOT = path.join(__dirname, '..');
-if (require.main === module) loadEnv(path.join(ROOT, '.env'));
+// Before the modules below are loaded. What is already set in the environment wins.
+if (require.main === module) {
+  for (const [key, value] of Object.entries(readEnv(path.join(ROOT, '.env')))) {
+    if (!(key in process.env)) process.env[key] = value;
+  }
+}
 
 const store = require('./store');
 
@@ -14,32 +21,10 @@ const devices = require('./devices');
 const { applyEvent, waitForFolderResult, clearFolderWaiters } = require('./events');
 const scheduler = require('./scheduler');
 const boards = require('./boards');
-const { resolveStatic } = require('../shared/static');
+const { resolveStatic, contentType } = require('../shared/static');
+const { DEVICE_REFUSED } = require('../shared/protocol');
 
 const WEB = path.join(ROOT, 'web');
-const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.webmanifest': 'application/manifest+json',
-  '.ico': 'image/x-icon'
-};
-
-function loadEnv(file) {
-  let text;
-  try { text = fs.readFileSync(file, 'utf8'); } catch (e) { return; }
-  for (const raw of text.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (!line || line.startsWith('#')) continue;
-    const i = line.indexOf('=');
-    if (i < 0) continue;
-    const key = line.slice(0, i).trim();
-    let val = line.slice(i + 1).trim().replace(/^(['"])(.*)\1$/, '$2');
-    if (!(key in process.env)) process.env[key] = val;
-  }
-}
 
 class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -58,6 +43,8 @@ async function readBody(req) {
     s += chunk;
     if (s.length > 1e6) throw new HttpError(413, 'Request too large');
   }
+  // The body can arrive long after the request was let in: the device may be removed by now.
+  if (req.viewer && !accessValid(req)) throw new HttpError(401, req.viewer.role === 'device' ? DEVICE_REFUSED : 'Log in first');
   if (!s) return {};
   let parsed;
   try { parsed = JSON.parse(s); } catch (e) { throw bad('Invalid JSON'); }
@@ -101,28 +88,28 @@ function stateBody() {
         merged: !!w.merged, error: w.error || null
       }))
     })),
-    running: db.tasks.filter((t) => t.status === 'doing' || t.status === 'paused').map((t) => t.id),    config: {
-      hasGithubToken: false,
+    running: db.tasks.filter((t) => t.status === 'doing' || t.status === 'paused').map((t) => t.id),
+    config: {
       stuckAfterSec: parseInt(process.env.STUCK_AFTER_SEC || '180', 10) || 180
     }
   };
 }
 
-const clients = new Map(); // SSE response -> {viewer, req} it was opened by
+const clients = new Map(); // SSE response -> the request that opened it
 
-// Is the access that opened a stream still valid (device not removed or re-paired, session alive)?
-function accessValid(c) {
-  if (c.viewer.role === 'device') {
-    const d = devices.byToken(String(c.req.headers['x-taskpilot-device']));
-    return !!d && d.id === c.viewer.deviceId;
+// Is the access of a request that was let in still valid (device not removed or re-paired, session alive)?
+function accessValid(req) {
+  if (req.viewer.role === 'device') {
+    const d = devices.byToken(String(req.headers['x-taskpilot-device']));
+    return !!d && d.id === req.viewer.deviceId;
   }
-  return !hubAuth || hubAuth.check(c.req);
+  return !hubAuth || hubAuth.check(req);
 }
 
 // End every stream whose access is no longer valid. Nothing is written to it.
 function sweepClients() {
-  for (const [res, c] of Array.from(clients)) {
-    if (accessValid(c)) continue;
+  for (const [res, req] of Array.from(clients)) {
+    if (accessValid(req)) continue;
     clients.delete(res);
     res.end();
   }
@@ -137,8 +124,8 @@ function broadcast() {
     // The state can be large: stringify it once, then put each distinct viewer in front of it.
     const rest = JSON.stringify(stateBody()).slice(1);
     const byViewer = new Map();
-    for (const [res, c] of clients) {
-      const key = JSON.stringify(c.viewer);
+    for (const [res, req] of clients) {
+      const key = JSON.stringify(req.viewer);
       if (!byViewer.has(key)) byViewer.set(key, 'event: state\ndata: {"viewer":' + key + ',' + rest + '\n\n');
       res.write(byViewer.get(key));
     }
@@ -165,8 +152,7 @@ let hubAuth = null; // the running hub's auth (routes are module-level)
 
 // Ask the device's runner to inspect/clone the folder, then record what it reports.
 async function addFolder(deviceId, input) {
-  const d = typeof deviceId === 'string' && devices.get(deviceId);
-  if (!d || d.removed) throw bad('Pick a device first');
+  const d = devices.get(deviceId);
   input = str(input, 1000).replace(/^"(.*)"$/, '$1');
   if (!input) throw bad('Enter a folder path or a GitHub URL');
   if (!devices.isOnline(d)) throw new HttpError(409, d.name + ' is offline');
@@ -223,7 +209,7 @@ route('GET', /^\/api\/state$/, (req) => publicState(req.viewer));
 route('GET', /^\/api\/events$/, (req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
   res.write('event: state\ndata: ' + JSON.stringify(publicState(req.viewer)) + '\n\n');
-  clients.set(res, { viewer: req.viewer, req });
+  clients.set(res, req);
   const ping = setInterval(() => res.write(': ping\n\n'), 20000);
   req.on('close', () => { clearInterval(ping); clients.delete(res); });
   return undefined;
@@ -410,7 +396,12 @@ route('DELETE', /^\/api\/tasks\/([\w-]+)$/, (req, res, m) => {
   return { ok: true };
 });
 
-route('POST', /^\/api\/devices\/pair-code$/, () => devices.createPairCode());
+// A code works without the token of the device that asked for it, so it would still work after that
+// device was removed.
+route('POST', /^\/api\/devices\/pair-code$/, (req) => {
+  if (req.viewer.role !== 'remote') throw new HttpError(403, 'Create pairing codes on the hub page');
+  return devices.createPairCode();
+});
 
 route('GET', /^\/api\/devices$/, () => devices.publicList());
 
@@ -450,13 +441,13 @@ route('POST', /^\/runner\/pair-login$/, async (req) => {
 
 route('GET', /^\/runner\/ping$/, (req) => {
   const device = devices.authRunner(req);
-  if (!device) throw new HttpError(401, 'Unknown or removed device');
+  if (!device) throw new HttpError(401, DEVICE_REFUSED);
   return { ok: true, deviceId: device.id };
 });
 
-route('GET', /^\/runner\/commands$/,(req, res) => {
+route('GET', /^\/runner\/commands$/, (req, res) => {
   const device = devices.authRunner(req);
-  if (!device) throw new HttpError(401, 'Unknown or removed device');
+  if (!device) throw new HttpError(401, DEVICE_REFUSED);
   const q = parseTarget(req.url).searchParams;
   // Commands the runner is still handling (not acked yet) are left out, so the poll can wait.
   const skip = String(q.get('skip') || '').split(',').filter(Boolean).slice(0, 500);
@@ -464,10 +455,11 @@ route('GET', /^\/runner\/commands$/,(req, res) => {
   return undefined;
 });
 
-route('POST', /^\/runner\/events$/,async (req) => {
-  const device = devices.authRunner(req);
-  if (!device) throw new HttpError(401, 'Unknown or removed device');
+route('POST', /^\/runner\/events$/, async (req) => {
+  if (!devices.authRunner(req)) throw new HttpError(401, DEVICE_REFUSED);
   const body = await readBody(req);
+  const device = devices.authRunner(req); // again: it may have been removed while the body arrived
+  if (!device) throw new HttpError(401, DEVICE_REFUSED);
   let changed = false;
   // A new outbox (lost or corrupted on the device) numbers its events from 1 again.
   if (typeof body.epoch === 'string' && body.epoch && body.epoch.length <= 100 && body.epoch !== device.epoch) {
@@ -493,7 +485,7 @@ route('POST', /^\/runner\/events$/,async (req) => {
 function serveStatic(req, res, pathname) {
   const file = resolveStatic(WEB, pathname);
   if (!file) return false;
-  res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache', 'X-Frame-Options': 'DENY' });
+  res.writeHead(200, { 'Content-Type': contentType(file), 'Cache-Control': 'no-cache', 'X-Frame-Options': 'DENY' });
   // A read error comes later, outside the request handler's try.
   fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
   return true;
@@ -532,7 +524,7 @@ function viewerOf(req, auth) {
   const token = req.headers['x-taskpilot-device'];
   if (token !== undefined) {
     const d = devices.byToken(String(token));
-    if (!d) throw new HttpError(401, 'Unknown or removed device');
+    if (!d) throw new HttpError(401, DEVICE_REFUSED);
     return { role: 'device', deviceId: d.id };
   }
   return auth.check(req) ? { role: 'remote', deviceId: null } : null;

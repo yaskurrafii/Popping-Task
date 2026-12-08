@@ -216,3 +216,53 @@ test('pair-login adopts folders and tasks without a device for the first device'
   const res = await pairLogin({ password: 'pw', name: 'Laptop' });
   assert.strictEqual(hub.store.db.folders[0].deviceId, res.json.deviceId);
 });
+
+// ---------- nothing a device did before its removal gives it access afterwards ----------
+
+test('only a logged-in remote can create pairing codes, and removing a device discards the open ones', async () => {
+  hub = await startHub({ password: 'pw' });
+  const cookie = await hub.login();
+  const pc = await hub.pairDevice('PC');
+  const laptop = await hub.pairDevice('Laptop');
+  const pairCode = (o) => hub.fetchJson('/api/devices/pair-code', { method: 'POST', ...o });
+  for (const o of [{ device: laptop.token }, { device: laptop.token, cookie }]) {
+    const refused = await pairCode(o);
+    assert.deepStrictEqual([refused.status, refused.json], [403, { error: 'Create pairing codes on the hub page' }]);
+  }
+  const { code } = (await pairCode({ cookie })).json;
+  await hub.fetchJson('/api/devices/' + laptop.deviceId, { method: 'DELETE', cookie });
+  for (const deviceId of [laptop.deviceId, pc.deviceId]) {
+    assert.strictEqual((await hub.fetchJson('/runner/pair', { method: 'POST', body: { code, name: 'x', deviceId } })).status, 400);
+  }
+  assert.strictEqual((await hub.fetchJson('/api/state', { device: pc.token })).status, 200);
+  const next = (await pairCode({ cookie })).json.code; // made after the removal: works
+  assert.strictEqual((await hub.fetchJson('/runner/pair', { method: 'POST', body: { code: next, name: 'x' } })).status, 200);
+});
+
+test('a request whose body arrives after the device was removed does nothing', async () => {
+  hub = await startHub({ password: 'pw' });
+  const cookie = await hub.login();
+  const pc = await hub.pairDevice('PC');
+  const laptop = await hub.pairDevice('Laptop');
+  await fetch(hub.url + '/runner/ping', { headers: { authorization: 'Bearer ' + pc.token } });
+  hub.store.db.folders.push({ id: 'f_1', name: 'app', deviceId: pc.deviceId, path: '/app' });
+  hub.store.db.boards.push({ id: 'b_1', name: 'PC board', deviceId: pc.deviceId, folderIds: ['f_1'] });
+  hub.store.db.tasks.push({ id: 't_1', key: 'T-1', boardId: 'b_1', title: 'x', status: 'failed', deviceId: laptop.deviceId, log: [] });
+  // Sends the headers now and the body when finish() is called.
+  const open = (p, headers) => {
+    const req = http.request(hub.url + p, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers } });
+    const answer = new Promise((resolve, reject) => {
+      req.on('error', reject);
+      req.on('response', (res) => { res.resume(); resolve(res.statusCode); });
+    });
+    req.write('{');
+    return (rest) => { req.end(rest); return answer; };
+  };
+  const task = open('/api/tasks', { 'X-Taskpilot-Device': laptop.token });
+  const events = open('/runner/events', { Authorization: 'Bearer ' + laptop.token });
+  await new Promise((r) => setTimeout(r, 200));
+  await hub.fetchJson('/api/devices/' + laptop.deviceId, { method: 'DELETE', cookie });
+  assert.strictEqual(await task('"boardId":"b_1","title":"run this on the PC"}'), 401);
+  assert.strictEqual(await events('"events":[{"seq":1,"type":"task.update","taskId":"t_1","patch":{"status":"doing"}}]}'), 401);
+  assert.deepStrictEqual(hub.store.db.tasks.map((t) => [t.id, t.status]), [['t_1', 'failed']]);
+});

@@ -17,7 +17,7 @@ if errorlevel 1 (
   set "missing=1"
 )
 rem Started the way the runner starts it: that finds claude.exe, not the claude.cmd of an npm install.
-if not defined missing node -e "const c = require('./runner/config').load('runner', { envFile: '.env' }).claude; require('child_process').execFileSync(c.bin, [...c.prefixArgs, '--version'], { stdio: 'ignore' })" >nul 2>nul
+if not defined missing node -e "const c = require('./runner/home').settings('runner').claude; require('child_process').execFileSync(c.bin, [...c.prefixArgs, '--version'], { stdio: 'ignore' })" >nul 2>nul
 if not defined missing if errorlevel 1 (
   echo Claude Code is missing. Run this in PowerShell, then run claude once and log in:  irm https://claude.ai/install.ps1 ^| iex
   set "missing=1"
@@ -40,7 +40,7 @@ if not "%~1"=="" exit /b 0
 
 echo Waiting for Taskpilot to start...
 set "url="
-for /f "delims=" %%u in ('node -p "'http://127.0.0.1:' + require('./runner/config').load('runner').uiPort"') do set "url=%%u"
+for /f "delims=" %%u in ('node -p "'http://127.0.0.1:' + require('./runner/home').settings('runner').uiPort"') do set "url=%%u"
 node -e "const end = Date.now() + 20000; (async function ask() { const r = await fetch(process.argv[1] + '/local/status', { signal: AbortSignal.timeout(2000) }).catch(() => null); if (r && r.ok) return; if (Date.now() > end) process.exit(1); setTimeout(ask, 500); })()" "%url%"
 if errorlevel 1 (
   echo Taskpilot did not start within 20 seconds. Double-click start-runner.cmd to see why.

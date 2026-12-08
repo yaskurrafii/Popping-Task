@@ -40,7 +40,7 @@ The hub is at http://localhost:4321. Other settings in `.env`: `PORT` (default 4
 
 ## 2. Add your PC or laptop
 
-Do this once on each Windows PC or laptop. Each one needs its own clone of this project. Do not share one project folder between two devices through OneDrive or a similar service: it holds the identity of the device.
+Do this once on each Windows PC or laptop. It needs a copy of this project folder. The device's own settings, tasks and working copies are kept outside it, in `%LOCALAPPDATA%Taskpilot`.
 
 1. Double-click `install-device.cmd`. It tells you if Node.js, Git or Claude Code is missing. It does not need administrator rights.
 2. A page opens. Enter the hub address, the hub password and a name for this device:
@@ -51,7 +51,14 @@ From then on Taskpilot starts by itself, without a window, when you log in to Wi
 
 After you update the project folder, double-click `install-device.cmd` again. It replaces the running copy, keeps your settings, and tasks that were running continue.
 
-**Coming from an older version?** Add the PC that already has your folders first: the first device takes over boards, folders and tasks that have no device yet. If a board had folders of several devices, it keeps only those of the device that now owns it.
+**Coming from an older version?**
+
+1. Update the hub first: double-click `start-docker.cmd`, or restart `start-hub.cmd` if you do not use Docker. If the setup page says "Update the hub first", this step is missing.
+2. Then run `install-device.cmd` on the PC that already has your folders, before any other device. The first device takes over boards, folders and tasks that have no device yet. If a board had folders of several devices, it keeps only those of the device that now owns it.
+
+Settings and tasks that an older version kept in the project's `runner` folder are moved to `%LOCALAPPDATA%Taskpilot` once. Repos it cloned, and working copies of tasks that are not done yet, stay in the project folder and are still used, so do not delete that folder.
+
+**Moved or cloned the project to another folder?** Double-click `install-device.cmd` in the new folder. It tells you which folder it replaces, and the device keeps its settings and boards.
 
 On macOS or Linux, run `npm run runner` and open http://127.0.0.1:4320. There is no installer for them.
 
@@ -115,7 +122,7 @@ To bring everything back after a power cut, also set the PC's BIOS/UEFI option *
 
 - **Usage limit:** the device pauses, the board shows it, and the waiting tasks resume by themselves when the limit resets. Nothing is lost.
 - **Network drop:** agents pause until the internet is back. If only the hub is unreachable, the device keeps working and stores events locally, then sends them when the connection returns so the board catches up.
-- **Device restarts:** tasks that were running are resumed from their saved session.
+- **Sign-out, restart or power cut:** tasks that were running are resumed from their saved session when you log in again.
 
 ## How a task runs
 
@@ -125,11 +132,11 @@ To bring everything back after a power cut, also set the PC's BIOS/UEFI option *
    The agent may only change files in the task's folders. It cannot commit, push, or switch branches itself.
 3. Every tool call (read, edit, command, plan update) becomes a line in the activity log.
 4. When the agent is done, Taskpilot commits, pushes, and opens a PR, and the task moves to **Needs your review**.
-5. Review the PR. Then click **Approve**: if the device has a `githubToken` in `runner/config.json`, the device merges the pull request. Otherwise the task is marked done, and the log and the pull request link remind you to merge it on GitHub yourself. To send the agent back to work on the same branch, write in **Ask for changes** and click **Send to agent**.
+5. Review the PR. Then click **Approve**: if the device has a `githubToken` in its settings, the device merges the pull request. Otherwise the task is marked done, and the log and the pull request link remind you to merge it on GitHub yourself. To send the agent back to work on the same branch, write in **Ask for changes** and click **Send to agent**.
 
 ## Device settings
 
-`runner/config.json` is created when you set up the device. These keys can be edited by hand. Double-click `install-device.cmd` afterwards to restart Taskpilot with them.
+The settings are in `%LOCALAPPDATA%Taskpilotconfig.json` (macOS and Linux: `~/.local/share/taskpilot/config.json`). The file is created when you set up the device. These keys can be edited by hand. Double-click `install-device.cmd` afterwards to restart Taskpilot with them.
 
 | Key | What it does |
 |---|---|
@@ -141,7 +148,9 @@ To bring everything back after a power cut, also set the PC's BIOS/UEFI option *
 | `claude` | `{ "bin": "claude", "prefixArgs": [] }`. Set `bin` to the full path if `claude` is not on your PATH. |
 | `allowedTools` | Tools the agent may use without asking. `null` means the default: file tools, Bash, TodoWrite and `ask_user`. git commit/push are always blocked. |
 
-When this file is first created, the old settings `GITHUB_TOKEN`, `MAX_CONCURRENT`, `CLAUDE_BIN` and `CLAUDE_ALLOWED_TOOLS` are copied from `.env`, if they are there.
+To keep these files somewhere else, set the environment variable `TASKPILOT_HOME` to a folder, in the Windows environment variables of your account. Do not use a folder that is synced to another PC: it holds the identity of the device.
+
+When `config.json` is first created, the old settings `GITHUB_TOKEN`, `MAX_CONCURRENT`, `CLAUDE_BIN` and `CLAUDE_ALLOWED_TOOLS` are copied from `.env`, if they are there.
 
 ## Troubleshooting
 
@@ -151,7 +160,7 @@ When this file is first created, the old settings `GITHUB_TOKEN`, `MAX_CONCURREN
 powershell -ExecutionPolicy Bypass -File scripts\install-autostart.ps1 -Role runner -Remove
 ```
 
-This is also how you uninstall: it stops Taskpilot and removes the Windows task and the Start Menu entry. Your settings and tasks stay.
+This is also how you uninstall: it stops Taskpilot and removes the Windows task and the Start Menu entry. Your settings and tasks stay in `%LOCALAPPDATA%Taskpilot`. If Windows refuses it because Taskpilot was installed from an administrator window, run the line once in PowerShell as administrator.
 
 **"Taskpilot is already running on this device, or port 4320 is in use".** Only one copy can run per device. Open the one that runs from the Start Menu. If another program uses the port, set another `uiPort`.
 
@@ -175,8 +184,8 @@ scripts/  Windows install scripts
 
 ## Safety notes
 
-- The agent runs on your machine with your Claude Code login, and may run shell commands (`Bash`) inside the task worktree. Only give it repos you are fine with an agent changing. To limit this, set `allowedTools` in `runner/config.json`.
+- The agent runs on your machine with your Claude Code login, and may run shell commands (`Bash`) inside the task worktree. Only give it repos you are fine with an agent changing. To limit this, set `allowedTools` in the [device settings](#device-settings).
 - The hub listens on `127.0.0.1` only unless you set `HOST`, which then requires `HUB_PASSWORD`.
 - **Anyone with the hub password can make agents run commands on every paired device.** Treat it like the password of those machines, and use a long one.
 - Without a password, the hub answers only requests addressed to `localhost` (other web pages cannot reach it through your browser), and every change must be sent as JSON.
-- The hub stores data in `data/db.json`. Each device keeps its state in `runner/data/`, cloned repos in `runner/workspace/` and worktrees in `runner/.taskpilot/`. All are git-ignored.
+- The hub stores data in `data/db.json` (git-ignored). Each device keeps its settings, its token, cloned repos and worktrees in `%LOCALAPPDATA%Taskpilot`.

@@ -47,7 +47,7 @@ async function freePort() {
   return port;
 }
 
-// A copy of the project with its own config and data.
+// A copy of the project, and the folder where its app keeps its files.
 async function install(name) {
   const root = path.join(base, name);
   const own = /^(config\.json.*|data|workspace|\.taskpilot)$/;
@@ -56,24 +56,64 @@ async function install(name) {
     fs.cpSync(path.join(ROOT, d), path.join(root, d), { recursive: true, filter: (f) => path.dirname(f) !== runner || !own.test(path.basename(f)) });
   }
   const port = await freePort();
-  fs.writeFileSync(path.join(root, 'runner', 'config.json'), JSON.stringify({
+  const home = path.join(base, name + ' home');
+  fs.mkdirSync(home);
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({
     uiPort: port, claude: { bin: process.execPath, prefixArgs: [FAKE] }, allowedRoots: [base]
   }));
-  return { root, port, url: 'http://127.0.0.1:' + port };
+  return { root, home, port, url: 'http://127.0.0.1:' + port };
 }
 
-function powershell(args) {
+function powershell(app, args) {
   return new Promise((resolve) => {
-    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', ...args], { windowsHide: true }, (err, stdout, stderr) => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', ...args], { windowsHide: true, env: { ...process.env, TASKPILOT_HOME: app.home } }, (err, stdout, stderr) => {
       resolve({ code: err ? err.code : 0, out: stdout + stderr });
     });
   });
 }
 
-const dryRun = (root, ...args) => powershell(['-File', path.join(root, 'scripts', 'install-autostart.ps1'), ...args, '-DryRun']);
-
 const quote = (s) => "'" + s.replace(/'/g, "''") + "'";
-const stopRunner = (root, seconds) => powershell(['-Command', '. ' + quote(path.join(root, 'scripts', 'runner-process.ps1')) + '; Stop-Runner -Root ' + quote(root) + ' -WaitSeconds ' + seconds]);
+const script = (app, name) => quote(path.join(app.root, 'scripts', name));
+
+// The real Task Scheduler is out of reach in here: modules are not loaded by themselves, and its commands
+// are replaced by fakes. $task is the installed task; $fail names the commands that fail. Each command
+// that changes something is printed.
+const FAKES = String.raw`
+Import-Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Utility, CimCmdlets, NetTCPIP
+$PSModuleAutoLoadingPreference = 'None'
+$ErrorActionPreference = 'Stop'
+$global:task = $null
+$global:fail = @()
+function Note($text) { Write-Host "> $text"; if (($text -split ' ')[0] -in $global:fail) { Write-Error -Category PermissionDenied "$text is refused" -ErrorAction Stop } }
+function New-ScheduledTaskAction($Execute, $Argument, $WorkingDirectory) { [pscustomobject]@{ WorkingDirectory = $WorkingDirectory } }
+function New-ScheduledTaskTrigger([switch]$AtLogOn, [switch]$Once, $User, $At, $RepetitionInterval) { 'trigger' }
+function New-ScheduledTaskSettingsSet($RestartCount, $RestartInterval, $MultipleInstances, $Priority, [switch]$AllowStartIfOnBatteries, [switch]$DontStopIfGoingOnBatteries, [switch]$StartWhenAvailable, $ExecutionTimeLimit) { [pscustomobject]@{ Enabled = $true } }
+function New-ScheduledTaskPrincipal($UserId, $LogonType, $RunLevel) { 'principal' }
+function Task($root, $state) { [pscustomobject]@{ Actions = @([pscustomobject]@{ WorkingDirectory = $root }); State = $state } }
+function Get-ScheduledTask { [CmdletBinding()] param($TaskName) $global:task }
+function Export-ScheduledTask { [CmdletBinding()] param($TaskName) $global:task.Actions[0].WorkingDirectory }
+function Register-ScheduledTask { [CmdletBinding()] param($TaskName, $Action, $Trigger, $Settings, $Principal, $Xml, [switch]$Force)
+  if ($Xml) { Note "restore $Xml"; $global:task = Task $Xml 'Ready' }
+  else { Note "register $($Action.WorkingDirectory)"; $global:task = Task $Action.WorkingDirectory $(if ($Settings.Enabled) { 'Ready' } else { 'Disabled' }) } }
+function Enable-ScheduledTask { [CmdletBinding()] param($TaskName) Note 'enable'; $global:task.State = 'Ready' }
+function Disable-ScheduledTask { [CmdletBinding()] param($TaskName) Note 'disable'; $global:task.State = 'Disabled' }
+function Start-ScheduledTask { [CmdletBinding()] param($TaskName) Note "start $($global:task.Actions[0].WorkingDirectory)"; if ($global:task.State -eq 'Disabled') { throw 'disabled' }; $global:task.State = 'Running' }
+function Stop-ScheduledTask { [CmdletBinding()] param($TaskName) Note 'stop' }
+function Unregister-ScheduledTask { [CmdletBinding(SupportsShouldProcess)] param($TaskName) Note 'unregister'; $global:task = $null }
+`;
+
+// Runs commands with the functions of the install scripts and the fakes. A failure exits with 1.
+function withFakes(app, commands) {
+  return powershell(app, ['-Command', FAKES + '. ' + script(app, 'runner-task.ps1') + '\ntry {\n' + commands + '\n} catch { Write-Host $_.Exception.Message; exit 1 } finally { Write-Host "task: $($global:task.State) $($global:task.Actions.WorkingDirectory)" }']);
+}
+const menuEntry = () => path.join(base, 'Taskpilot.url');
+const INSTALL = (app) => 'Install-Runner ' + [app.root, menuEntry(), process.execPath, 'me'].map(quote).join(' ');
+const REMOVE = (app) => 'Remove-Runner ' + [app.root, menuEntry(), process.execPath].map(quote).join(' ');
+const changes = (out) => out.split(/\r?\n/).filter((l) => l.startsWith('> ')).map((l) => l.slice(2));
+
+// Without the task that may be installed on this PC.
+const dryRun = (app, ...args) => powershell(app, ['-Command', 'function Get-ScheduledTask {}; & ' + script(app, 'install-autostart.ps1') + ' ' + args.join(' ') + ' -DryRun']);
+const stopRunner = (app, seconds) => powershell(app, ['-Command', '. ' + script(app, 'runner-process.ps1') + '; Stop-Runner -Root ' + quote(app.root) + ' -WaitSeconds ' + seconds]);
 
 const status = (app) => fetch(app.url + '/local/status').then((r) => r.json(), () => null);
 
@@ -84,10 +124,10 @@ async function startHidden(app, { deaf = false } = {}) {
   const conhost = path.join(process.env.SystemRoot, 'System32', 'conhost.exe');
   let pid;
   if (deaf) {
-    pid = spawn(conhost, ['--headless', process.execPath, 'runner\\index.js', '--background'], { cwd: app.root, detached: true, stdio: 'ignore' }).pid;
+    pid = spawn(conhost, ['--headless', process.execPath, 'runner\\index.js', '--background'], { cwd: app.root, env: { ...process.env, TASKPILOT_HOME: app.home }, detached: true, stdio: 'ignore' }).pid;
   } else {
     const line = conhost + ' --headless "' + process.execPath + '" runner\\index.js --background';
-    const { out } = await powershell(['-Command', '(Invoke-CimMethod Win32_Process -MethodName Create -Arguments @{ CommandLine = ' + quote(line) + '; CurrentDirectory = ' + quote(app.root) + ' }).ProcessId']);
+    const { out } = await powershell(app, ['-Command', '$s = New-CimInstance Win32_ProcessStartup -ClientOnly -Property @{ EnvironmentVariables = [string[]]@(Get-ChildItem env: | ForEach-Object { $_.Name + [char]61 + $_.Value }) }; (Invoke-CimMethod Win32_Process -MethodName Create -Arguments @{ CommandLine = ' + quote(line) + '; CurrentDirectory = ' + quote(app.root) + '; ProcessStartupInformation = $s }).ProcessId']);
     pid = parseInt(out, 10);
     assert.ok(pid > 0, out);
   }
@@ -113,7 +153,7 @@ async function working(app, opts) {
   const wrapper = path.join(base, 'claude.js');
   fs.writeFileSync(wrapper, "if (process.argv.includes('--mcp-config')) require('fs').writeFileSync(" + JSON.stringify(agentPid) + ', String(process.pid));\n' +
     'process.env.FAKE_CLAUDE_SCRIPT = ' + JSON.stringify(script) + ';\nrequire(' + JSON.stringify(FAKE) + ');');
-  const file = path.join(app.root, 'runner', 'config.json');
+  const file = path.join(app.home, 'config.json');
   fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file)), claude: { bin: process.execPath, prefixArgs: [wrapper] } }));
 
   const host = await startHidden(app, opts);
@@ -130,7 +170,7 @@ async function working(app, opts) {
   const { board } = await post('/api/boards', { name: 'Work', folderIds: [folder.id] });
   await post('/api/tasks', { boardId: board.id, title: 'Wait' });
   scheduler.tick();
-  const data = path.join(app.root, 'runner', 'data');
+  const data = path.join(app.home, 'data');
   const task = () => JSON.parse(fs.readFileSync(path.join(data, 'tasks.json'), 'utf8')).tasks[0];
   await until(() => { try { return fs.existsSync(agentPid) && task().sessionId === 's-1'; } catch (e) { return false; } });
   return { host, node: parseInt(fs.readFileSync(path.join(data, 'runner.lock'), 'utf8'), 10), agent: parseInt(fs.readFileSync(agentPid, 'utf8'), 10), task };
@@ -145,7 +185,7 @@ test('-Role runner -DryRun: the hidden command, the folder, the Start Menu entry
   const app = await install('my install');
   const menu = path.join(base, 'menu');
   fs.mkdirSync(menu);
-  const { code, out } = await dryRun(app.root, '-Role', 'runner', '-StartMenuDir', menu);
+  const { code, out } = await dryRun(app, '-Role', 'runner', '-StartMenuDir', quote(menu));
   assert.strictEqual(code, 0, out);
   assert.match(out, /Execute +: .*\\System32\\conhost\.exe\r?\n/i);
   assert.match(out, /Arguments +: --headless "[^"]+\\node\.exe" runner\\index\.js --background\r?\n/);
@@ -159,7 +199,7 @@ test('-Role runner -Remove -DryRun names the task and the Start Menu entry and k
   const app = await install('my install');
   const entry = path.join(base, 'Taskpilot.url');
   fs.writeFileSync(entry, 'x');
-  const { code, out } = await dryRun(app.root, '-Role', 'runner', '-Remove', '-StartMenuDir', base);
+  const { code, out } = await dryRun(app, '-Role', 'runner', '-Remove', '-StartMenuDir', quote(base));
   assert.strictEqual(code, 0, out);
   assert.match(out, /Would .*remove task 'Taskpilot Runner'/);
   assert.ok(out.includes(entry), out);
@@ -187,7 +227,7 @@ for (const deaf of [false, true]) {
     const app = await install('my install');
     const w = await working(app, { deaf });
 
-    const { code, out } = await stopRunner(app.root, deaf ? 2 : 30);
+    const { code, out } = await stopRunner(app, deaf ? 2 : 30);
     assert.strictEqual(code, 0, out);
     assert.strictEqual(/did not stop by itself/.test(out), deaf, out);
     await until(() => !alive(w.host));
@@ -196,27 +236,131 @@ for (const deaf of [false, true]) {
   });
 }
 
-test('Assert-RunnerStopped refuses while an app runs, and ignores a left-over lock file', WINDOWS, async () => {
-  const app = await install('my install');
-  const check = () => powershell(['-Command', '. ' + quote(path.join(app.root, 'scripts', 'runner-process.ps1')) + '; Assert-RunnerStopped ' + quote(app.root) + ' ' + app.port]);
-  const data = path.join(app.root, 'runner', 'data');
+test('Get-RunnerProblem names an app that still runs, and ignores a left-over lock file', WINDOWS, async () => {
+  const app = await install('my [install]');
+  const check = async () => (await powershell(app, ['-Command', '. ' + script(app, 'runner-process.ps1') + '; Get-RunnerProblem ' + quote(app.home) + ' ' + app.port])).out;
+  const data = path.join(app.home, 'data');
   fs.mkdirSync(data);
   const lock = path.join(data, 'runner.lock');
 
   fs.writeFileSync(lock, String(process.pid)); // a node process that is older than the file: its owner
-  assert.ok((await check()).out.includes('still running (pid ' + process.pid + ')'));
+  assert.ok((await check()).includes('still running (pid ' + process.pid + ')'));
   fs.utimesSync(lock, 1e9, 1e9); // the pid was used again
-  const free = await check();
-  assert.strictEqual(free.code, 0, free.out);
+  assert.strictEqual(await check(), '');
 
   await startHidden(app);
   await until(() => status(app));
-  assert.ok((await check()).out.includes('Port ' + app.port + ' is used by node'));
+  assert.ok((await check()).includes('Port ' + app.port + ' is used by node'));
 });
 
-test('the Start Menu entry opens the local page', WINDOWS, async () => {
+// ---------- install and remove, with a fake Task Scheduler ----------
+
+test('a first install registers, starts and writes the Start Menu entry', WINDOWS, async () => {
   const app = await install('my install');
-  const script = quote(path.join(app.root, 'scripts', 'install-autostart.ps1'));
-  await powershell(['-Command', '. ' + script + ' -Role runner -DryRun -StartMenuDir ' + quote(base) + '; Write-StartMenuEntry $url']);
-  assert.strictEqual(fs.readFileSync(path.join(base, 'Taskpilot.url'), 'utf8'), '[InternetShortcut]\r\nURL=' + app.url + '\r\n');
+  const { code, out } = await withFakes(app, INSTALL(app));
+  assert.strictEqual(code, 0, out);
+  assert.deepStrictEqual(changes(out), ['register ' + app.root, 'stop', 'enable', 'start ' + app.root]);
+  assert.strictEqual(fs.readFileSync(menuEntry(), 'utf8'), '[InternetShortcut]\r\nURL=' + app.url + '\r\n');
+});
+
+test('when the task cannot be registered the running app is not stopped, and the message has the administrator hint', WINDOWS, async () => {
+  const app = await install('my install');
+  await startHidden(app);
+  await until(() => status(app));
+  const { code, out } = await withFakes(app, '$global:task = Task ' + quote(app.root) + " 'Running'; $global:fail = 'register'\n" + INSTALL(app));
+  assert.strictEqual(code, 1, out);
+  assert.match(out, /Nothing was changed/);
+  assert.match(out, /as administrator/);
+  assert.ok(out.includes('task: Running ' + app.root), out);
+  assert.ok(await status(app));
+});
+
+test('a failure after the stop brings back the task that was installed before and starts it', WINDOWS, async () => {
+  const app = await install('my install');
+  for (const step of ['enable', 'home']) {
+    if (step === 'home') fs.writeFileSync(path.join(app.root, 'runner', 'home.js'), "if (process.argv[2]) process.exit(1); console.log(JSON.stringify({ home: 'x', uiPort: " + app.port + ' }));');
+    const { code, out } = await withFakes(app, '$global:task = Task ' + quote(app.root) + " 'Running'; $global:fail = '" + step + "'\n" + INSTALL(app));
+    assert.strictEqual(code, 1, out);
+    assert.deepStrictEqual(changes(out).slice(-2), ['restore ' + app.root, 'start ' + app.root]);
+    assert.match(out, /installed before was started again/);
+    assert.ok(out.includes('task: Running ' + app.root), out);
+  }
+});
+
+test('when nothing can be brought back, the message says that Taskpilot is stopped and how to start it', WINDOWS, async () => {
+  const app = await install('my install');
+  for (const before of ['', '$global:task = Task ' + quote(app.root) + " 'Running'; "]) {
+    const { code, out } = await withFakes(app, before + "$global:fail = 'start'\n" + INSTALL(app));
+    assert.strictEqual(code, 1, out);
+    assert.match(out, /Taskpilot is stopped now\. Double-click install-device\.cmd/);
+    assert.ok(/task: Ready/.test(out), out); // not disabled: it starts at the next log-on
+  }
+});
+
+test('a Start Menu entry that cannot be written does not prevent the start', WINDOWS, async () => {
+  const app = await install('my install');
+  fs.mkdirSync(menuEntry());
+  const { code, out } = await withFakes(app, INSTALL(app));
+  assert.strictEqual(code, 0, out);
+  assert.ok(out.includes('task: Running ' + app.root), out);
+  assert.ok(out.includes('open ' + app.url), out);
+});
+
+test('installing from another folder names the folder it replaces, stops its app and takes over its files', WINDOWS, async () => {
+  const app = await install('new copy');
+  const old = { ...await install('old copy'), home: app.home };
+  fs.writeFileSync(path.join(app.home, 'config.json'), JSON.stringify({ uiPort: old.port, deviceId: 'd_1' }));
+  const host = await startHidden(old);
+  await until(() => status(old));
+  // An earlier version kept its files in the project.
+  fs.renameSync(path.join(app.home, 'config.json'), path.join(old.root, 'runner', 'config.json'));
+  const { code, out } = await withFakes(app, '$global:task = Task ' + quote(old.root) + " 'Running'\n" + INSTALL(app));
+  assert.strictEqual(code, 0, out);
+  assert.ok(out.includes('replaces the Taskpilot that was installed from ' + old.root), out);
+  await until(() => !alive(host));
+  assert.ok(out.includes('task: Running ' + app.root), out);
+  assert.strictEqual(JSON.parse(fs.readFileSync(path.join(app.home, 'config.json'), 'utf8')).deviceId, 'd_1');
+  assert.ok(fs.readFileSync(menuEntry(), 'utf8').includes(old.url)); // the port of the settings that were taken over
+});
+
+test('installing also takes over from a folder that no longer exists', WINDOWS, async () => {
+  const app = await install('my install');
+  const gone = path.join(base, 'gone');
+  const { code, out } = await withFakes(app, '$global:task = Task ' + quote(gone) + " 'Ready'\n" + INSTALL(app));
+  assert.strictEqual(code, 0, out);
+  assert.ok(out.includes(gone) && out.includes('task: Running ' + app.root), out);
+});
+
+test('-Remove from another folder changes nothing and names the folder that owns the task', WINDOWS, async () => {
+  const app = await install('my install');
+  const owner = await install('owner');
+  fs.writeFileSync(menuEntry(), 'x');
+  await startHidden(app);
+  await until(() => status(app));
+  const { code, out } = await withFakes(app, '$global:task = Task ' + quote(owner.root) + " 'Running'\n" + REMOVE(app));
+  assert.strictEqual(code, 1, out);
+  assert.deepStrictEqual(changes(out), []);
+  assert.ok(out.includes('installed from ' + owner.root), out);
+  assert.ok(fs.existsSync(menuEntry()));
+  assert.ok(await status(app));
+});
+
+test('-Remove stops the app and removes the task and the entry; it says so when something still runs', WINDOWS, async () => {
+  const app = await install('my install');
+  const host = await startHidden(app);
+  await until(() => status(app));
+  fs.writeFileSync(menuEntry(), 'x');
+  const before = '$global:task = Task ' + quote(app.root) + " 'Running'\n";
+  let { code, out } = await withFakes(app, before + REMOVE(app));
+  assert.strictEqual(code, 0, out);
+  assert.deepStrictEqual(changes(out), ['disable', 'stop', 'unregister']);
+  assert.match(out, /Taskpilot is stopped\./);
+  await until(() => !alive(host));
+  assert.ok(!fs.existsSync(menuEntry()));
+
+  fs.mkdirSync(path.join(app.home, 'data'), { recursive: true });
+  fs.writeFileSync(path.join(app.home, 'data', 'runner.lock'), String(process.pid));
+  ({ code, out } = await withFakes(app, before + REMOVE(app)));
+  assert.strictEqual(code, 1, out);
+  assert.ok(out.includes('may still be running. Another Taskpilot runner is still running (pid ' + process.pid + ')'), out);
 });

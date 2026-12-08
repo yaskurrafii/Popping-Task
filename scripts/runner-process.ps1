@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
   Finds and stops the Taskpilot runner of one project folder, also one of an earlier version or in a
-  start-runner.cmd window. Defines functions for install-autostart.ps1; does nothing when run alone.
+  start-runner.cmd window. Defines functions for runner-task.ps1; does nothing when run alone.
   -Interrupt is for Stop-Runner itself.
 #>
 param([int]$Interrupt)
@@ -90,20 +90,21 @@ function Stop-Runner([string]$Root, [int]$WaitSeconds = 30) {
   }
 }
 
-# Fails when something Stop-Runner could not recognise still uses the runner's data or its port, for
-# example a runner that was started as administrator.
-function Assert-RunnerStopped([string]$Root, [int]$Port) {
-  $lock = Get-Item (Join-Path $Root 'runner\data\runner.lock') -ErrorAction SilentlyContinue
-  if ($lock) {
+# What Stop-Runner could not recognise and still uses the files or the port of the app, for example a
+# runner that was started as administrator. Nothing when all is stopped. $Folders: those with a data folder.
+function Get-RunnerProblem([string[]]$Folders, [int]$Port) {
+  foreach ($folder in $Folders) {
+    $lock = Get-Item -LiteralPath "$folder\data\runner.lock" -ErrorAction SilentlyContinue
+    if (-not $lock) { continue }
     $id = 0
     $null = [int]::TryParse([IO.File]::ReadAllText($lock.FullName), [ref]$id)
     $owner = Get-CimInstance Win32_Process -Filter "ProcessId = $id and Name = 'node.exe'"
     # Started after the lock was written: only the pid is the same.
-    if ($owner -and $owner.CreationDate -le $lock.LastWriteTime) { throw "Another Taskpilot runner is still running (pid $id). Close it, then try again." }
+    if ($owner -and $owner.CreationDate -le $lock.LastWriteTime) { return "Another Taskpilot runner is still running (pid $id). Close it, then try again." }
   }
   $listener = Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($listener) {
     $name = (Get-Process -Id $listener.OwningProcess -ErrorAction SilentlyContinue).ProcessName
-    throw "Port $Port is used by $name (pid $($listener.OwningProcess)). Close it, or set another uiPort in runner\config.json, then try again."
+    return "Port $Port is used by $name (pid $($listener.OwningProcess)). Close it, or set another uiPort in config.json, then try again."
   }
 }

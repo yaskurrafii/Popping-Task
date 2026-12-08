@@ -8,11 +8,15 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { pipeline } = require('stream');
+const { resolveStatic } = require('../shared/static');
 
 const SETUP_PAGE = path.join(__dirname, 'ui', 'setup.html');
 const DEFAULT_HUB = 'http://localhost:4321';
 const DEVICE_REFUSED = 'Unknown or removed device'; // the hub's 401 for a bad device token
 const MAX_BODY = 1e6;
+// The paths the hub's API uses. No dots and no percent-encoding, so the hub cannot read one as
+// something outside /api/.
+const API_PATH = /^\/api(\/[\w-]+)+$/;
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -27,7 +31,7 @@ const MIME = {
 const HOP_HEADERS = ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade'];
 // accept-encoding: a compressed 401 could not be read here.
 const DROP_FROM_BROWSER = HOP_HEADERS.concat('host', 'origin', 'cookie', 'authorization', 'x-taskpilot-device', 'accept-encoding', 'expect');
-const DROP_FROM_HUB = HOP_HEADERS.concat('set-cookie');
+const DROP_FROM_HUB = HOP_HEADERS.concat('set-cookie', 'x-frame-options');
 
 class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -80,19 +84,8 @@ function without(headers, names) {
 async function sendFile(res, file) {
   let data;
   try { data = await fs.promises.readFile(file); } catch (e) { throw new HttpError(404, 'Not found'); }
-  // This page needs no login, so no other site may show it in a frame and steer the user's clicks.
-  res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache', 'X-Frame-Options': 'DENY' });
+  res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
   res.end(data);
-}
-
-// The file a URL path names inside dir. The path is decoded once, then checked.
-function fileIn(dir, pathname) {
-  let rel;
-  try { rel = decodeURIComponent(pathname.slice(1)); } catch (e) { throw new HttpError(400, 'Bad path'); }
-  const root = path.resolve(dir);
-  const file = path.join(root, rel);
-  if (!file.startsWith(root + path.sep)) throw new HttpError(404, 'Not found');
-  return file;
 }
 
 // Host stops DNS rebinding; Origin and the JSON type stop other sites from changing anything.
@@ -112,11 +105,12 @@ async function create({ port, webDir, getConfig, onPair, onRejected }) {
   let actualPort = port;
 
   async function pair(req, res) {
+    const text = await readText(req);
+    // Checked after the last wait before onPair: pairing twice would register this device twice.
     if (getConfig().token) throw new HttpError(409, 'Already set up');
-    const body = parseObject(await readText(req));
-    if (!body) throw new HttpError(400, 'Invalid JSON');
-    // Two at once would register this device twice.
     if (pairing) throw new HttpError(409, 'Setup is already running');
+    const body = parseObject(text);
+    if (!body) throw new HttpError(400, 'Invalid JSON');
     pairing = true;
     try {
       const name = typeof body.name === 'string' ? body.name.trim() : '';
@@ -133,7 +127,7 @@ async function create({ port, webDir, getConfig, onPair, onRejected }) {
     sendJson(res, 200, { ok: true });
   }
 
-  // `target` is a path that starts with /api/, so it cannot change the host it is appended to.
+  // `target` is an API_PATH plus the query, so it cannot change the host it is appended to.
   function forward(req, res, target) {
     const { token, hubUrl } = getConfig();
     if (!token) return sendJson(res, 401, { error: 'Set up this device first' }, { 'X-Taskpilot-Setup': '1' });
@@ -153,9 +147,17 @@ async function create({ port, webDir, getConfig, onPair, onRejected }) {
     // http.request does not follow redirects, so the token only goes to the hub's origin.
     const out = (origin.startsWith('https:') ? https : http).request(origin + target, { method: req.method, headers, agent: false });
     let answered = false;
+    const fail = () => {
+      if (answered) return;
+      answered = true;
+      out.destroy();
+      unreachable();
+    };
     out.setSocketKeepAlive(true, 30000); // notice a hub that vanished while a stream is open
-    out.on('error', () => { if (!answered) unreachable(); });
+    out.on('error', fail);
+    out.on('upgrade', (hubRes, socket) => { socket.destroy(); fail(); }); // never asked for
     out.on('response', (hubRes) => {
+      if (hubRes.statusCode < 200) return fail(); // not a final answer, and writeHead throws below 100
       answered = true;
       const answerHeaders = without(hubRes.headers, DROP_FROM_HUB);
       if (hubRes.statusCode === 401) {
@@ -177,7 +179,9 @@ async function create({ port, webDir, getConfig, onPair, onRejected }) {
     if (body && body.error === DEVICE_REFUSED) {
       headers['x-taskpilot-setup'] = '1';
       // Not when the device was paired again while this request was on its way.
-      if (getConfig().token === token) onRejected();
+      if (getConfig().token === token) {
+        (async () => onRejected())().catch((e) => console.error('[local page] onRejected failed:', e));
+      }
     }
     delete headers['content-length'];
     res.writeHead(401, headers);
@@ -186,22 +190,29 @@ async function create({ port, webDir, getConfig, onPair, onRejected }) {
 
   async function handle(req, res) {
     checkRequest(req, actualPort);
-    // Only a plain path: no absolute-form target. Appended to a fixed origin it stays a path, and
-    // URL resolves every ".." and backslash before the routes below look at it.
+    // Only a plain path: no absolute-form target. Appended to a fixed origin it stays a path.
     if (!req.url.startsWith('/')) throw new HttpError(400, 'Bad path');
     const url = new URL('http://localhost' + req.url);
     const p = url.pathname;
-    if (p.startsWith('/api/')) return forward(req, res, p + url.search);
+    const sent = req.url.split(/[?#]/)[0]; // before URL resolved any ".." or backslash
+    if (p.startsWith('/api/') || sent.startsWith('/api/')) {
+      if (!API_PATH.test(sent)) throw new HttpError(400, 'Bad path');
+      return forward(req, res, sent + url.search);
+    }
     if (req.method === 'POST' && p === '/local/pair') return pair(req, res);
     if (req.method !== 'GET') throw new HttpError(404, 'Not found');
     const cfg = getConfig();
     if (p === '/local/status') return sendJson(res, 200, { paired: !!cfg.token, hubUrl: cfg.hubUrl || DEFAULT_HUB, deviceName: cfg.deviceName || os.hostname() });
     if (p === '/setup') return cfg.token ? redirect(res, '/') : sendFile(res, SETUP_PAGE);
-    if (p === '/') return cfg.token ? sendFile(res, path.join(webDir, 'index.html')) : redirect(res, '/setup');
-    return sendFile(res, fileIn(webDir, p));
+    if (p === '/' && !cfg.token) return redirect(res, '/setup');
+    const file = resolveStatic(webDir, p);
+    if (!file) throw new HttpError(404, 'Not found');
+    return sendFile(res, file);
   }
 
   const server = http.createServer(async (req, res) => {
+    // This page needs no login, so no other site may show it in a frame and steer the user's clicks.
+    res.setHeader('X-Frame-Options', 'DENY');
     try {
       await handle(req, res);
     } catch (e) {

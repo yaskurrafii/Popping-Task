@@ -14,6 +14,7 @@ const devices = require('./devices');
 const { applyEvent, waitForFolderResult, clearFolderWaiters } = require('./events');
 const scheduler = require('./scheduler');
 const boards = require('./boards');
+const { resolveStatic } = require('../shared/static');
 
 const WEB = path.join(ROOT, 'web');
 const MIME = {
@@ -483,11 +484,9 @@ route('POST', /^\/runner\/events$/,async (req) => {
 // ---------- server ----------
 
 function serveStatic(req, res, pathname) {
-  const rel = pathname === '/' ? 'index.html' : decodeURIComponent(pathname.slice(1));
-  const file = path.join(WEB, rel);
-  if (!file.startsWith(WEB + path.sep) && file !== WEB) return false;
-  if (!fs.existsSync(file) || !fs.statSync(file).isFile()) return false;
-  res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
+  const file = resolveStatic(WEB, pathname);
+  if (!file) return false;
+  res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache', 'X-Frame-Options': 'DENY' });
   fs.createReadStream(file).pipe(res);
   return true;
 }

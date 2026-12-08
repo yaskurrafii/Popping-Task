@@ -419,3 +419,100 @@ test('normalizeHubUrl', () => {
 test('the default port of the local page is 4320', () => {
   assert.strictEqual(config.defaults().uiPort, 4320);
 });
+
+test('device names with a colon do not lead out of the web folder', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'taskpilot-ui-'));
+  cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const d of ['web/sub', 'runner']) fs.mkdirSync(path.join(root, d), { recursive: true });
+  fs.writeFileSync(path.join(root, 'runner', 'config.json'), 'SECRET');
+  const ui = await startUi({ hubUrl: 'http://localhost:1', token: 'tok' }, { webDir: path.join(root, 'web') });
+  for (const p of ['/CON:%2f..%2f..%2frunner%2fconfig.json', '/COM1:..%5c..%5c..%5crunner%5cconfig.json', '/sub%5cNUL:%5c..%5c..%5c..%5crunner%5cconfig.json']) {
+    const res = await raw(ui, p);
+    assert.ok(!res.text.includes('SECRET'), p);
+    assert.strictEqual(res.status, 404, p);
+  }
+});
+
+test('every answer has X-Frame-Options: DENY, also when the hub sends another value', async () => {
+  const hub = await fakeHub((req, res) => { res.writeHead(req.url === '/api/no' ? 401 : 200, { 'X-Frame-Options': 'ALLOWALL' }); res.end('{}'); });
+  const cfg = { hubUrl: hub.url, token: 'tok' };
+  const ui = await startUi(cfg);
+  const check = async (status, p, opts) => {
+    const res = await raw(ui, p, opts);
+    assert.strictEqual(res.status, status, p);
+    assert.strictEqual(res.headers['x-frame-options'], 'DENY', p);
+  };
+  await check(200, '/');
+  await check(302, '/setup');
+  await check(200, '/local/status');
+  await check(404, '/missing');
+  await check(403, '/', { headers: { Host: 'evil.example' } });
+  await check(200, '/api/state');
+  await check(401, '/api/no');
+  cfg.hubUrl = 'http://127.0.0.1:' + await freePort();
+  await check(502, '/api/state');
+  cfg.token = '';
+  await check(401, '/api/state');
+  await check(200, '/setup');
+});
+
+test('only plain /api/ paths are forwarded', async () => {
+  const hub = await fakeHub((req, res) => res.end('{}'));
+  const ui = await startUi({ hubUrl: hub.url, token: 'tok' });
+  const bad = ['/api/..%2f/index.html', '/api/..%2findex.html', '/api/%2F', '/api/a%5cb', '/api/a\\b', '/api/%2e%2e/index.html', '/api/%2E/state',
+    '/api/../index.html', '/api/x/../state', '/api/./state', '/x/../api/state', '/api/..%252findex.html', '/api/..', '/api//state'];
+  for (const p of bad) assert.strictEqual((await raw(ui, p)).status, 400, p);
+  assert.strictEqual(hub.requests.length, 0);
+  for (const p of ['/api/state', '/api/tasks/t_1-a/answer', '/api/x?next=..%2f&b=%5c']) assert.strictEqual((await raw(ui, p)).status, 200, p);
+  assert.deepStrictEqual(hub.requests.map((r) => r.url), ['/api/state', '/api/tasks/t_1-a/answer', '/api/x?next=..%2f&b=%5c']);
+});
+
+test('/local/pair refuses when the device was paired while the body was arriving', async () => {
+  const cfg = { token: '' };
+  const ui = await startUi(cfg);
+  const status = new Promise((resolve, reject) => {
+    const req = http.request(ui.url + '/local/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, agent: false }, (res) => { res.resume(); resolve(res.statusCode); });
+    req.on('error', reject);
+    req.write('{"hubUrl":"localhost:4999",');
+    setTimeout(() => { cfg.token = 'tok'; req.end('"password":"x","name":"Laptop"}'); }, 100);
+  });
+  assert.strictEqual(await status, 409);
+  assert.strictEqual(ui.seen.pair.length, 0);
+});
+
+const ODD_ANSWERS = {
+  'status 099': 'HTTP/1.1 099 Odd\r\nContent-Length: 0\r\n\r\n',
+  'an upgrade': 'HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n',
+  '101 without an upgrade': 'HTTP/1.1 101 Switching Protocols\r\n\r\n',
+  'no HTTP at all': 'hello\r\n\r\n'
+};
+for (const [name, answer] of Object.entries(ODD_ANSWERS)) {
+  test('a hub that answers with ' + name + ' gives a 502', { timeout: 5000 }, async () => {
+    const sockets = new Set();
+    const server = net.createServer((s) => { sockets.add(s); s.on('error', () => {}); s.once('data', () => s.write(answer)); });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    cleanup.push(() => new Promise((r) => { for (const s of sockets) s.destroy(); server.close(r); }));
+    const hubUrl = 'http://127.0.0.1:' + server.address().port;
+    const ui = await startUi({ hubUrl, token: 'tok' });
+    const res = await raw(ui, '/api/state');
+    assert.strictEqual(res.status, 502);
+    assert.deepStrictEqual(res.json, { error: 'Cannot reach the hub at ' + hubUrl });
+    assert.strictEqual((await raw(ui, '/local/status')).status, 200);
+  });
+}
+
+for (const [name, onRejected] of Object.entries({
+  throws: () => { throw new Error('boom'); },
+  rejects: async () => { throw new Error('boom'); }
+})) {
+  test('the browser still gets the 401 when onRejected ' + name, async (t) => {
+    const log = t.mock.method(console, 'error', () => {});
+    const hub = await fakeHub((req, res) => { res.writeHead(401); res.end('{"error":"Unknown or removed device"}'); });
+    const ui = await startUi({ hubUrl: hub.url, token: 'tok' }, { onRejected });
+    const res = await raw(ui, '/api/state');
+    assert.strictEqual(res.status, 401);
+    assert.strictEqual(res.headers['x-taskpilot-setup'], '1');
+    assert.strictEqual(log.mock.callCount(), 1);
+    assert.match(String(log.mock.calls[0].arguments), /boom/);
+  });
+}

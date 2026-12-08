@@ -380,10 +380,10 @@ test('-Remove works without node, with the folder and the port from the settings
   assert.ok(out.includes('Port ' + app.port + ' is used by node'), out);
 
   // The script itself, with a PATH that has no node.
-  ({ code, out } = await powershell(app, ['-Command', "$env:PATH = \"$env:SystemRoot\System32\"; function Get-ScheduledTask {}; & " + script(app, 'install-autostart.ps1') + ' -Role runner -Remove -DryRun']));
+  ({ code, out } = await powershell(app, ['-Command', "$env:PATH = \"$env:SystemRoot\\System32\"; function Get-ScheduledTask {}; & " + script(app, 'install-autostart.ps1') + ' -Role runner -Remove -DryRun']));
   assert.strictEqual(code, 0, out);
   assert.match(out, /Would stop and remove task/);
-  ({ code, out } = await powershell(app, ['-Command', "$env:PATH = \"$env:SystemRoot\System32\"; function Get-ScheduledTask {}; & " + script(app, 'install-autostart.ps1') + ' -Role runner -DryRun']));
+  ({ code, out } = await powershell(app, ['-Command', "$env:PATH = \"$env:SystemRoot\\System32\"; function Get-ScheduledTask {}; & " + script(app, 'install-autostart.ps1') + ' -Role runner -DryRun']));
   assert.strictEqual(code, 1, out);
 });
 

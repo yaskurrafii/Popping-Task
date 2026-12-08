@@ -27,7 +27,7 @@ const STATUS = {
   doing: ['Agent working', '#E4EAFC', '#1C3A9E'],
   failed: ['Stopped', '#FCEFEC', '#A3321A'],
   paused: ['Paused', '#FBF1D9', '#7A4F0A'],
-  review: ['Needs your review', '#FBEBDF', '#8A3B10'],
+  review: ['Needs your review', '#F1E6F7', '#6A2C8A'],
   done: ['Done', '#E3F3E8', '#1D6B3A']
 };
 const KIND = {
@@ -50,7 +50,7 @@ let S = null;          // server state
 let offset = 0;        // server clock - local clock
 const ui = {
   board: null,
-  drafts: new Map(),           // board id -> {text, targets} typed there while another board is open
+  drafts: new Map(),           // board id -> what was typed there while another board is open (see openBoard)
   folderPanel: false,
   boardModal: false,
   modalFolders: new Set(),
@@ -63,7 +63,8 @@ const ui = {
   devicesPanel: false,
   addIds: null,          // Add device is open: the device ids from when it was opened
   pair: null,            // {code, expiresAt} of the last pairing code
-  passwordSet: false
+  passwordSet: false,
+  local: false           // this is the page of a device app, which needs no login
 };
 let es = null;           // the SSE connection
 let connectNo = 0;       // counts connect() calls: an older one still waiting gives up
@@ -166,13 +167,24 @@ function columnOf(t) { return t.status === 'failed' || t.status === 'paused' ? '
 // The local page of a device that is not paired (any more) marks its 401 with this header.
 function needsSetup(res) { return res.status === 401 && res.headers.has('X-Taskpilot-Setup'); }
 
+// What an action says when it got no answer. It is not sent again by itself.
+const NO_HUB = 'Cannot reach the hub. Try again in a moment.';
+
 async function api(method, url, body) {
-  const res = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+  let res;
+  try {
+    res = await fetch(url, { method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+  } catch (e) {
+    throw new Error(NO_HUB);
+  }
   let data = {};
   try { data = await res.json(); } catch (e) { /* empty */ }
+  const login = res.status === 401 && url !== '/api/login' && !ui.local;
   if (needsSetup(res)) location.replace('/setup');
-  else if (res.status === 401 && url !== '/api/login' && !isDevice()) showLogin();
-  if (!res.ok) throw Object.assign(new Error(data.error || 'Request failed (' + res.status + ')'), { status: res.status });
+  else if (login) showLogin();
+  // Without a message of its own, 502 to 504 come from a proxy in front of a hub that is down.
+  const message = data.error || (res.status >= 502 && res.status <= 504 ? NO_HUB : 'Request failed (' + res.status + ')');
+  if (!res.ok) throw Object.assign(new Error(message), { login });
   return data;
 }
 
@@ -181,20 +193,31 @@ function showError(el, msg) {
   el.hidden = !msg;
 }
 
+// Shows errors of something that was started on this board, there: when another board is open by now,
+// they wait until this one is opened again.
+function boardErrors(boardId, sel) {
+  return (msg) => {
+    if (ui.board === boardId) return showError($(sel), msg);
+    const draft = ui.drafts.get(boardId);
+    if (draft) draft.errors[sel] = msg;
+  };
+}
+
 // ---------- rendering ----------
 
 // Make a board the open one. What was typed for the board before it waits there.
 function openBoard(id) {
   if (id === ui.board) return;
   const input = $('#task-input');
-  if (ui.board) ui.drafts.set(ui.board, { text: input.value, targets: ui.targets });
-  const draft = ui.drafts.get(id) || { text: '', targets: new Set() };
+  const folderInput = $('#folder-input');
+  if (ui.board) ui.drafts.set(ui.board, { text: input.value, targets: ui.targets, folder: folderInput.value, errors: {} });
+  const draft = ui.drafts.get(id) || { text: '', targets: new Set(), folder: '', errors: {} };
   ui.board = id;
   ui.targets = draft.targets;
   input.value = draft.text;
-  ui.folderPanel = false;
-  showError($('#composer-error'), '');
-  showError($('#folder-error'), '');
+  folderInput.value = draft.folder;
+  ui.folderPanel = !!draft.errors['#folder-error'];
+  for (const sel of ['#composer-error', '#folder-error']) showError($(sel), draft.errors[sel]);
 }
 
 // An open board stays open when its device goes offline. Without one, open the remembered board or
@@ -239,6 +262,7 @@ function renderHeader() {
 }
 
 function renderBoards() {
+  $('#sidebar').hidden = false;
   $('#board-count').textContent = 'Boards · ' + S.boards.length;
   $('#new-board-btn').hidden = !isDevice();
   $('#new-board-hint').hidden = isDevice();
@@ -267,7 +291,10 @@ function emptyState() {
     const reasons = Array.from(new Set(S.boards.map(boardProblem).filter(Boolean)));
     return '<h1 class="h1">No board can be opened right now</h1>' + reasons.map((r) => '<p>' + esc(r) + '</p>').join('');
   }
-  if (!isDevice()) return '<h1 class="h1">No boards yet</h1><p>Create boards from Taskpilot on your PC or laptop.</p>';
+  if (!isDevice()) {
+    return '<h1 class="h1">No boards yet</h1><p>Create boards from Taskpilot on your PC or laptop.</p>' +
+      ((S.devices || []).length ? '' : '<p>Not installed yet? Double-click install-device.cmd there.</p>');
+  }
   return '<h1 class="h1">Create your first board</h1>' +
     '<p>A board groups the folders an agent may work in. Each folder is its own git repo, and changes are pushed to that folder\'s repo.</p>' +
     '<button type="button" class="btn-primary" data-action="open-board-modal">New board</button>';
@@ -291,9 +318,9 @@ function renderMain() {
     const f = folder(id);
     if (!f) return '';
     const dev = folderDevice(f);
-    return '<span class="fchip" title="' + esc(f.path) + '">' + ICON.folder + esc(f.name) +
+    return '<span class="fchip" title="' + esc(f.path) + '">' + ICON.folder + '<span class="fchip-text">' + esc(f.name) +
       (f.slug ? ' <small>' + esc(f.slug) + '</small>' : ' <small>no GitHub remote</small>') +
-      ' <small>' + esc(f.deviceRemoved ? 'device removed' : dev ? dev.name : f.deviceId ? 'device removed' : 'no device') + '</small>' +
+      ' <small>' + esc(f.deviceRemoved ? 'device removed' : dev ? dev.name : f.deviceId ? 'device removed' : 'no device') + '</small></span>' +
       (manage ? '<button type="button" data-action="disconnect-folder" data-id="' + f.id + '" aria-label="Disconnect folder ' + esc(f.name) + '">' + ICON.x + '</button>' : '') + '</span>';
   }).join('');
   $('#board-folders').innerHTML = chips || '<span class="muted">None</span>';
@@ -620,15 +647,16 @@ function linkify(s) {
 
 // ---------- actions ----------
 
-async function run(fn, errEl) {
+// errTo: the element for the error, or a function that shows it. Without one it is an alert.
+async function run(fn, errTo) {
   if (ui.busy) return;
   ui.busy = true;
-  if (errEl) showError(errEl, '');
+  const show = typeof errTo === 'function' ? errTo : (msg) => { if (errTo) showError(errTo, msg); else if (msg) alert(msg); };
+  show('');
   try {
     await fn();
   } catch (e) {
-    if (e.status === 401) { /* the login screen is already showing */ } else if (errEl) showError(errEl, e.message);
-    else alert(e.message);
+    if (!e.login) show(e.message); // else the login screen is already showing
   } finally {
     ui.busy = false;
     if (ui.boardModal) updateBoardHint();
@@ -636,19 +664,16 @@ async function run(fn, errEl) {
 }
 
 // Asks this device's runner to inspect or clone the folder (can take minutes while cloning).
-async function addFolderFrom(input, errEl, btn) {
-  const value = input.value.trim();
-  if (!value) return showError(errEl, 'Enter a folder path or a GitHub URL');
+async function addFolderFrom(value, show, btn) {
+  if (!value) return show('Enter a folder path or a GitHub URL');
   const label = btn.textContent;
   btn.textContent = /^(https?:|git@)/i.test(value) ? 'Cloning…' : 'Checking…';
   btn.disabled = true;
   try {
-    showError(errEl, '');
-    const { folder: f } = await api('POST', '/api/folders', { input: value });
-    input.value = '';
-    return f;
+    show('');
+    return (await api('POST', '/api/folders', { input: value })).folder;
   } catch (e) {
-    showError(errEl, e.message);
+    show(e.message);
     return null;
   } finally {
     btn.textContent = label;
@@ -679,6 +704,7 @@ function renderDevices() {
   }).join('') : '<p class="muted" style="margin:0">No devices yet. Add one to start running tasks.</p>');
   if (ui.addIds && list.some((d) => !ui.addIds.has(d.id))) closeAddDevice(); // the device paired: done
   $('#add-box').hidden = !ui.addIds;
+  $('#pair-details').hidden = isDevice(); // the hub only gives codes to its own page
   $('#devices-foot').hidden = !!ui.addIds;
   $('#pair-code').textContent = !ui.pair ? '' : pairLeft() ? ui.pair.code : 'Expired';
   $('#pair-count').textContent = ui.pair ? pairCountdown() : '';
@@ -697,12 +723,12 @@ function newPairCode() {
   }, $('#devices-error'));
 }
 
-// An offline device can hand its folders and tasks to another device (e.g. after a reinstall paired
+// An offline device can hand its boards, folders and tasks to another device (e.g. after a reinstall paired
 // as a new device). Removed devices do it with POST /api/devices/<id>/move-to.
 function moveSelect(d, list) {
   const others = list.filter((x) => x.id !== d.id);
   if (d.online || !others.length) return '';
-  return '<select class="move-select" data-move-from="' + esc(d.id) + '" aria-label="Move the folders and tasks of ' + esc(d.name) + ' to another device">' +
+  return '<select class="move-select" data-move-from="' + esc(d.id) + '" aria-label="Move the boards, folders and tasks of ' + esc(d.name) + ' to another device">' +
     '<option value="">Move to…</option>' + others.map((x) => '<option value="' + esc(x.id) + '">' + esc(x.name) + '</option>').join('') + '</select>';
 }
 
@@ -774,7 +800,7 @@ const actions = {
   },
   'connect-existing': (el) => {
     const b = board();
-    run(() => api('PATCH', '/api/boards/' + b.id, { folderIds: b.folderIds.concat(el.dataset.id) }), $('#folder-error'));
+    run(() => api('PATCH', '/api/boards/' + b.id, { folderIds: b.folderIds.concat(el.dataset.id) }), boardErrors(b.id, '#folder-error'));
   },
   'disconnect-folder': (el) => {
     const b = board();
@@ -786,26 +812,30 @@ const actions = {
     renderMain();
   },
   'pick-model': (el) => { ui.model = el.dataset.id; storageSet('tp.model', ui.model); renderMain(); },
-  'send-task': () => run(async () => {
-    const title = $('#task-input').value.trim();
-    if (!title) throw new Error('Describe the task first');
-    const boardId = ui.board;
-    await api('POST', '/api/tasks', { boardId, title, folderIds: Array.from(ui.targets), model: ui.model });
-    if (ui.board !== boardId) return ui.drafts.delete(boardId); // another board was opened meanwhile
-    $('#task-input').value = '';
-    ui.targets.clear();
-  }, $('#composer-error')),
+  'send-task': () => {
+    const boardId = ui.board; // another board may be open when the answer comes
+    const { targets } = ui;
+    return run(async () => {
+      const title = $('#task-input').value.trim();
+      if (!title) throw new Error('Describe the task first');
+      await api('POST', '/api/tasks', { boardId, title, folderIds: Array.from(targets), model: ui.model });
+      const draft = ui.drafts.get(boardId);
+      if (ui.board === boardId) $('#task-input').value = '';
+      else if (draft) draft.text = '';
+      targets.clear();
+    }, boardErrors(boardId, '#composer-error'));
+  },
   'open-devices': () => openDevices(),
   'close-devices': () => closeDevices(),
   'add-device': () => {
     ui.addIds = new Set((S.devices || []).map((d) => d.id));
     renderDevices();
-    $('#pair-details summary').focus(); // the button that had the focus is hidden now
+    $(isDevice() ? '#devices-modal [data-action="close-devices"]' : '#pair-details summary').focus(); // the button that had the focus is hidden now
   },
   'new-pair-code': () => newPairCode(),
   'remove-device': (el) => {
     const d = device(el.dataset.id);
-    if (!d || !confirm('Remove ' + d.name + '? Its folders and tasks stay here but can no longer run until you pair a device again.')) return;
+    if (!d || !confirm('Remove ' + d.name + '? Its boards, folders and tasks stay here, but its boards cannot be opened until you connect it again.')) return;
     run(() => api('DELETE', '/api/devices/' + encodeURIComponent(d.id)), $('#devices-error'));
   },
   logout: async () => {
@@ -863,12 +893,19 @@ document.addEventListener('submit', async (e) => {
   const kind = form.dataset.form;
   if (kind === 'connect-folder') {
     const boardId = ui.board; // another board may be open when a clone is done
-    const f = await addFolderFrom($('#folder-input'), $('#folder-error'), form.querySelector('button'));
+    const show = boardErrors(boardId, '#folder-error');
+    const value = $('#folder-input').value.trim();
+    const f = await addFolderFrom(value, show, form.querySelector('button'));
+    if (!f) return;
+    const draft = ui.drafts.get(boardId);
+    if (ui.board === boardId) $('#folder-input').value = '';
+    else if (draft) draft.folder = '';
     const b = S && S.boards.find((x) => x.id === boardId);
-    if (f && b && !b.folderIds.includes(f.id)) run(() => api('PATCH', '/api/boards/' + b.id, { folderIds: b.folderIds.concat(f.id) }), $('#folder-error'));
+    if (b && !b.folderIds.includes(f.id)) run(() => api('PATCH', '/api/boards/' + b.id, { folderIds: b.folderIds.concat(f.id) }), show);
   } else if (kind === 'modal-folder') {
-    const f = await addFolderFrom($('#modal-folder-input'), $('#modal-folder-error'), $('#modal-folder-btn'));
-    if (f) { ui.modalFolders.add(f.id); renderBoardModal(); }
+    const input = $('#modal-folder-input');
+    const f = await addFolderFrom(input.value.trim(), (msg) => showError($('#modal-folder-error'), msg), $('#modal-folder-btn'));
+    if (f) { input.value = ''; ui.modalFolders.add(f.id); renderBoardModal(); }
   } else if (kind === 'login') {
     const password = $('#login-password').value;
     try {
@@ -893,7 +930,7 @@ $('#device-list').addEventListener('change', (e) => {
   const from = device(sel.dataset.moveFrom);
   const to = device(sel.value);
   sel.value = '';
-  if (!from || !to || !confirm('Move every folder and task of ' + from.name + ' to ' + to.name + '? Tasks running on ' + from.name + ' stop; Retry runs them on ' + to.name + '.')) return;
+  if (!from || !to || !confirm('Move every board, folder and task of ' + from.name + ' to ' + to.name + '? Tasks running on ' + from.name + ' stop; Retry runs them on ' + to.name + '.')) return;
   run(() => api('POST', '/api/devices/' + encodeURIComponent(from.id) + '/move-to', { targetDeviceId: to.id }), $('#devices-error'));
 });
 $('#pair-details').addEventListener('toggle', (e) => { if (e.target.open && !pairLeft()) newPairCode(); });
@@ -917,20 +954,39 @@ function applyState(next) {
   renderDevices();
 }
 
-// Ask the hub who we are: 'ok', 'login', 'setup' (this device is not paired) or 'down'. Only a real
-// answer of the hub counts: a 502 or no answer at all never means "log in".
+// Ask the hub who we are: 'ok', 'login', 'setup' (this device is not paired), 'old' (the hub does not know
+// devices with their own page yet) or 'down'. Only a real answer of the hub counts: a 502 or no answer at
+// all never means "log in". Nor does anything on the page of a device app.
 async function checkAccess() {
   try {
     const res = await fetch('/api/me', { signal: AbortSignal.timeout(10000) });
+    ui.local = res.headers.has('X-Taskpilot-Local');
     if (needsSetup(res)) return 'setup';
-    if (res.status === 401) return isDevice() ? 'down' : 'login';
+    if (res.status === 401) return ui.local ? 'down' : 'login';
     if (!res.ok) return 'down';
     const me = await res.json();
     ui.passwordSet = !!me.passwordSet;
-    return me.authed ? 'ok' : 'login';
+    if (ui.local && me.role === undefined) return 'old';
+    if (!me.authed) return ui.local ? 'down' : 'login';
+    return 'ok';
   } catch (e) {
     return 'down';
   }
+}
+
+// In place of the board, until the hub answers as a newer one.
+function showOldHub() {
+  S = null;
+  closeTask();
+  closeBoardModal();
+  closeDevices();
+  $('#conn-banner').hidden = true;
+  $('#topbar-right').hidden = true;
+  $('#sidebar').hidden = true;
+  $('#board-view').hidden = true;
+  $('#empty-state').hidden = false;
+  setHtml($('#empty-state'), '<h1 class="h1">Update the hub first</h1><p>The hub is older than Taskpilot on this device. ' +
+    'On the PC with the hub, double-click start-docker.cmd, or restart start-hub.cmd if you do not use Docker.</p>');
 }
 
 function disconnect() {
@@ -948,6 +1004,11 @@ async function connect(afterError) {
   if (no !== connectNo) return;
   if (access === 'setup') return location.replace('/setup');
   if (access === 'login') return showLogin();
+  if (access === 'old') {
+    showOldHub();
+    retryTimer = setTimeout(connect, RETRY_MS);
+    return;
+  }
   if (access === 'down' || afterError) {
     $('#conn-banner').hidden = false;
     retryTimer = setTimeout(connect, RETRY_MS);

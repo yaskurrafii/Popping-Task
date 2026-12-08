@@ -4,8 +4,6 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Taskpilot</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <meta name="theme-color" content="#16181D">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
@@ -65,7 +63,7 @@
             <div class="panel" id="folder-panel" hidden>
               <form class="row-form" data-form="connect-folder">
                 <label for="folder-input" class="label">Folder path or GitHub URL</label>
-                <input id="folder-input" type="text" class="input" autocomplete="off" placeholder="C:\projects\web  or  https://github.com/you/api">
+                <input id="folder-input" type="text" class="input" autocomplete="off" placeholder="C:\Users\you\projects\web or  https://github.com/you/api">
                 <button type="submit" class="btn-dark">Connect</button>
               </form>
               <p class="form-error" id="folder-error" hidden></p>

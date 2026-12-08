@@ -13,6 +13,7 @@ function defaults() {
     maxConcurrent: 2,
     allowedRoots: [os.homedir()],
     githubToken: '',
+    uiPort: 4320, // the local page (127.0.0.1 only)
     claude: { bin: 'claude', prefixArgs: [] },
     allowedTools: null
   };

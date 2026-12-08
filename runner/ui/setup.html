@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Set up this device - Taskpilot</title>
+<meta name="theme-color" content="#16181D">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+<style>
+/* The login overlay is fixed; this card is taller and must scroll on a low screen. */
+.login { position: static; min-height: 100vh; }
+</style>
+</head>
+<body>
+<main class="login">
+  <form class="login-card" id="setup-form" method="post" action="/local/pair">
+    <div class="logo"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 11l3 3 8-8"/><path d="M20 12v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9"/></svg></div>
+    <h1 class="h2">Set up this device</h1>
+    <div class="field">
+      <label for="hub-url" class="label strong">Hub address</label>
+      <input id="hub-url" type="text" inputmode="url" class="input lg" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+    </div>
+    <div class="field">
+      <label for="hub-password" class="label strong">Hub password</label>
+      <input id="hub-password" type="password" class="input lg" autocomplete="current-password" required>
+    </div>
+    <div class="field">
+      <label for="device-name" class="label strong">Device name</label>
+      <input id="device-name" type="text" class="input lg" autocomplete="off" spellcheck="false" maxlength="40" required>
+    </div>
+    <p class="form-error" id="setup-error" role="alert" hidden></p>
+    <button type="submit" class="btn-primary" id="setup-submit">Connect this device</button>
+  </form>
+</main>
+<script>
+(function () {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const form = $('setup-form');
+  const button = $('setup-submit');
+  const label = button.textContent;
+  const NO_ANSWER = 'Taskpilot on this device does not answer. Check that it is running.';
+
+  function showError(msg) {
+    $('setup-error').textContent = msg;
+    $('setup-error').hidden = !msg;
+  }
+
+  function setBusy(busy) {
+    form.setAttribute('aria-busy', String(busy));
+    button.disabled = busy;
+    button.textContent = busy ? 'Connecting…' : label;
+  }
+
+  // Prefill, but keep what was typed while the answer was on its way.
+  fetch('/local/status').then((r) => r.json()).then((s) => {
+    if (s.paired) return location.replace('/');
+    if (!$('hub-url').value) $('hub-url').value = s.hubUrl;
+    if (!$('device-name').value) $('device-name').value = s.deviceName;
+    if (document.activeElement === document.body) $('hub-password').focus();
+  }).catch(() => showError(NO_ANSWER));
+
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (button.disabled) return;
+    showError('');
+    setBusy(true);
+    let msg = NO_ANSWER;
+    try {
+      const res = await fetch('/local/pair', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hubUrl: $('hub-url').value, password: $('hub-password').value, name: $('device-name').value })
+      });
+      if (res.ok) return location.replace('/');
+      msg = (await res.json()).error || 'Setup failed (' + res.status + ')';
+    } catch (err) { /* no answer */ }
+    setBusy(false);
+    showError(msg);
+  });
+})();
+</script>
+</body>
+</html>

@@ -211,9 +211,9 @@ async function create({ port, webDir, getConfig, onPair, onRejected }) {
   }
 
   const server = http.createServer(async (req, res) => {
-    // This page needs no login, so no other site may show it in a frame and steer the user's clicks.
-    res.setHeader('X-Frame-Options', 'DENY');
     try {
+      // This page needs no login, so no other site may show it in a frame and steer the user's clicks.
+      res.setHeader('X-Frame-Options', 'DENY');
       await handle(req, res);
     } catch (e) {
       if (!e.status) console.error('[local page]', e);

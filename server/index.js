@@ -64,6 +64,13 @@ async function readBody(req) {
   return parsed && typeof parsed === 'object' ? parsed : {};
 }
 
+// The request target as a URL on a fixed host. It is only ever a path: "//api/state" is that path,
+// not "/state" on a host "api". Targets that are no valid URL reference or no path get a 400.
+function parseTarget(target) {
+  if (!target.startsWith('/') || !URL.canParse(target, 'http://localhost')) throw bad('Bad request target');
+  return new URL('http://localhost' + target);
+}
+
 function str(v, max) {
   return typeof v === 'string' ? v.trim().slice(0, max || 500) : '';
 }
@@ -450,7 +457,7 @@ route('GET', /^\/runner\/ping$/, (req) => {
 route('GET', /^\/runner\/commands$/,(req, res) => {
   const device = devices.authRunner(req);
   if (!device) throw new HttpError(401, 'Unknown or removed device');
-  const q = new URL(req.url, 'http://localhost').searchParams;
+  const q = parseTarget(req.url).searchParams;
   // Commands the runner is still handling (not acked yet) are left out, so the poll can wait.
   const skip = String(q.get('skip') || '').split(',').filter(Boolean).slice(0, 500);
   devices.pollCommands(device, req, res, q.get('wait'), skip);
@@ -487,7 +494,8 @@ function serveStatic(req, res, pathname) {
   const file = resolveStatic(WEB, pathname);
   if (!file) return false;
   res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache', 'X-Frame-Options': 'DENY' });
-  fs.createReadStream(file).pipe(res);
+  // A read error comes later, outside the request handler's try.
+  fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
   return true;
 }
 
@@ -543,8 +551,8 @@ async function createHub(opts) {
   folderTimeoutMs = opts.folderTimeoutMs || 180000;
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url, 'http://localhost');
     try {
+      const url = parseTarget(req.url);
       checkRequest(req, url, password);
       if (req.method === 'POST' && url.pathname === '/api/login') {
         return sendJson(res, 200, auth.login(req, res, await readBody(req)));

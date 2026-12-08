@@ -12,14 +12,14 @@ before(() => {
   base = fs.mkdtempSync(path.join(os.tmpdir(), 'taskpilot-static-'));
   web = path.join(base, 'web');
   for (const d of ['web/sub', 'web-old', 'runner']) fs.mkdirSync(path.join(base, d), { recursive: true });
-  for (const f of ['web/index.html', 'web/app.js', 'web/a b.js', 'web/sub/x.js', 'web-old/a.js', 'runner/config.json']) fs.writeFileSync(path.join(base, f), f);
+  for (const f of ['web/index.html', 'web/app.js', 'web/a b.js', 'web/icon-100.png', 'web/sub/x.js', 'web-old/a.js', 'runner/config.json']) fs.writeFileSync(path.join(base, f), f);
   fs.symlinkSync(path.join(base, 'runner'), path.join(web, 'link'), 'junction');
 });
 after(() => fs.rmSync(base, { recursive: true, force: true }));
 
 test('resolveStatic finds normal files, and / is index.html', () => {
   const { resolveStatic } = require('../shared/static');
-  const ok = { '/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/a%20b.js': 'a b.js', '/sub/x.js': 'sub/x.js', '/sub%2fx.js': 'sub/x.js' };
+  const ok = { '/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/a%20b.js': 'a b.js', '/icon-100.png': 'icon-100.png', '/sub/x.js': 'sub/x.js', '/sub%2fx.js': 'sub/x.js' };
   for (const [p, f] of Object.entries(ok)) assert.strictEqual(resolveStatic(web, p), path.join(web, f), p);
   assert.strictEqual(resolveStatic(path.relative(process.cwd(), web), '/app.js'), path.join(web, 'app.js'));
 });

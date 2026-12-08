@@ -12,7 +12,7 @@ function resolveStatic(root, pathname) {
   try { rel = decodeURIComponent(pathname.slice(1)) || 'index.html'; } catch (e) { return null; }
   // On Windows a colon makes a drive, a stream or a device name ("CON:"), and path functions leave
   // a ".." after a device name in place, so a check on the text would not see where it leads.
-  if (/[:\\0]/.test(rel)) return null;
+  if (/[:\\\u0000]/.test(rel)) return null;
   const base = path.resolve(root);
   const file = path.resolve(base, rel);
   if (!inside(base, file)) return null;

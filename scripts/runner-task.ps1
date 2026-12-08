@@ -12,8 +12,16 @@ function Get-InstallCommand([string]$Root, [string]$Arguments) {
   "powershell -ExecutionPolicy Bypass -File `"$Root\scripts\install-autostart.ps1`" $Arguments"
 }
 
-# runner\home.js decides where the app keeps its files: {home, uiPort}.
+# runner\home.js decides where the app keeps its files: {home, uiPort}. Without node (-Remove must work
+# after Node.js was uninstalled) the same is worked out here.
 function Get-RunnerInfo([string]$Root, [string]$Node) {
+  if (-not $Node) {
+    $folder = if ($env:TASKPILOT_HOME) { $env:TASKPILOT_HOME } else { "$env:LOCALAPPDATA\Taskpilot" }
+    $port = 4320
+    try { $port = [int](Get-Content -LiteralPath "$folder\config.json" -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json).uiPort } catch { } # none, or damaged
+    if (-not $port) { $port = 4320 }
+    return [pscustomobject]@{ home = $folder; uiPort = $port }
+  }
   $json = & $Node "$Root\runner\home.js"
   if ($LASTEXITCODE -ne 0) { throw 'Could not read the settings of Taskpilot. See the message above.' }
   ConvertFrom-Json "$json"
@@ -49,11 +57,14 @@ function Get-OtherRoot([string]$Root, $Task) {
   if ($folder -and $folder -ne [IO.Path]::GetFullPath($Root).TrimEnd('\')) { $folder } else { '' }
 }
 
-# The message of a failed change to the task.
+# The message of a failed change to the task. $Root: the folder that the task belongs to.
 function Get-TaskError($ErrorRecord, [string]$Root) {
   $text = $ErrorRecord.Exception.Message.Trim()
   if ($ErrorRecord.CategoryInfo.Category -eq 'PermissionDenied' -or $ErrorRecord.FullyQualifiedErrorId -match '0x80070005') {
-    $text += "`nTaskpilot may have been installed from an administrator window. Open PowerShell as administrator, run this once, then try again:`n  " + (Get-InstallCommand $Root '-Role runner -Remove')
+    # Its folder may be gone. Then nothing of it can still run, and removing the task is enough.
+    $command = if (Test-Path -LiteralPath "$Root\scripts\install-autostart.ps1") { Get-InstallCommand $Root '-Role runner -Remove' }
+      else { "Unregister-ScheduledTask -TaskName '$RunnerTask' -Confirm:`$false" }
+    $text += "`nTaskpilot may have been installed from an administrator window. Open PowerShell as administrator, run this once, then try again:`n  $command"
   }
   $text
 }

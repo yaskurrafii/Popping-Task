@@ -68,8 +68,8 @@ async function checkOldLock(dataDir) {
 // written last: until then nothing counts as moved, and the next start does it again.
 async function move(from, dir = folder()) {
   from = path.resolve(from);
-  if (path.relative(from, dir) === '' || !fs.existsSync(config.file(from))) return;
-  if (!fs.existsSync(config.file(dir))) await copy(from, dir);
+  if (path.relative(from, dir) === '') return;
+  if (fs.existsSync(config.file(from)) && !fs.existsSync(config.file(dir))) await copy(from, dir);
   // What cannot be deleted now is not used any more, and is tried again at the next start.
   try { await removeMoved(from, dir); } catch (e) {
     console.error('[runner] could not delete the moved files in ' + from + ': ' + e.message);
@@ -99,20 +99,39 @@ async function copy(from, dir) {
   }
 }
 
-// Only when they are the files that were moved: config.json holds the token of this device.
+// Only when they are the files that were moved: config.json holds the token of this device. It goes first.
+// Until data/ is gone too, config.json.moved says that it was moved (the name is git-ignored).
 async function removeMoved(from, dir) {
-  if (!oldFolders(dir).includes(from)) return;
-  const [was, is] = [from, dir].map((d) => fs.readFileSync(config.file(d)));
-  if (!was.equals(is) && JSON.parse(was).deviceId !== JSON.parse(is).deviceId) return;
+  if (!oldFolders(dir).includes(from) || !fs.existsSync(from)) return;
   const oldData = path.join(from, 'data');
-  const unlock = await lock.take(oldData); // not while an earlier version still runs on them
-  try { await files.retryLocked(() => fs.rmSync(config.file(from), { force: true })); } finally { await unlock(); }
+  const mark = config.file(from) + '.moved';
+  if (fs.existsSync(config.file(from))) {
+    const [was, is] = [from, dir].map((d) => fs.readFileSync(config.file(d)));
+    if (!was.equals(is) && JSON.parse(was).deviceId !== JSON.parse(is).deviceId) return;
+    const unlock = await lock.take(oldData); // not while an earlier version still runs on them
+    try {
+      fs.writeFileSync(mark, '');
+      await files.retryLocked(() => fs.rmSync(config.file(from), { force: true }));
+    } finally {
+      await unlock();
+    }
+  }
+  // Copies of a damaged config.json have a token in them too.
+  for (const name of fs.readdirSync(from).filter((f) => f.startsWith('config.json.corrupt-'))) {
+    await files.retryLocked(() => {
+      fs.copyFileSync(path.join(from, name), path.join(dir, name));
+      fs.rmSync(path.join(from, name));
+    });
+  }
+  if (!fs.existsSync(mark)) return;
   await files.retryLocked(() => fs.rmSync(oldData, { recursive: true, force: true }));
+  fs.rmSync(mark);
 }
 
-// The settings the app will start with, also before move(). Changes nothing.
-function settings(projectRunner, dir = folder()) {
-  const from = [dir, projectRunner].find((d) => fs.existsSync(config.file(d))) || dir;
+// The settings the app will start with, also before move(). `oldRunner` is the runner folder of the project
+// that the installer will replace; its settings are taken over first. Changes nothing.
+function settings(projectRunner, dir = folder(), oldRunner = '') {
+  const from = [dir, oldRunner, projectRunner].find((d) => d && fs.existsSync(config.file(d))) || dir;
   return config.peek(from, { envFile: path.join(projectRunner, '..', '.env') });
 }
 

@@ -22,7 +22,8 @@ if ($Role -eq 'runner') {
   . (Join-Path $PSScriptRoot 'runner-task.ps1')
   $entry = Join-Path $StartMenuDir 'Taskpilot.url'
   try {
-    $node = (Get-Command node -CommandType Application | Select-Object -First 1).Source
+    # -Remove also works without node.
+    $node = (Get-Command node -CommandType Application -ErrorAction $(if ($Remove) { 'SilentlyContinue' } else { 'Stop' }) | Select-Object -First 1).Source
     if (-not $DryRun) {
       if ($Remove) { Remove-Runner $root $entry $node; exit 0 }
       # The task does not get the variables of this window.

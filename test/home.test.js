@@ -174,3 +174,40 @@ test('node runner/index.js moves the files before it starts; node runner/home.js
     await exited;
   }
 });
+
+test('move: old data that could not be deleted is deleted at the next start, and copies of a damaged config move along', async (t) => {
+  write(path.join(from, 'config.json'), { token: 'a', deviceId: 'd_1' });
+  write(path.join(from, 'config.json.corrupt-1'), { token: 'older' });
+  write(path.join(from, 'data', 'tasks.json'), { tasks: [1] });
+  const left = () => fs.readdirSync(from).sort();
+  const rm = fs.rmSync;
+  const locked = t.mock.method(fs, 'rmSync', (f, o) => {
+    if (f === path.join(from, 'data')) throw Object.assign(new Error('held'), { code: 'EIO' });
+    return rm(f, o);
+  });
+  const errors = t.mock.method(console, 'error', () => {});
+  await home.move(from, dir);
+  assert.strictEqual(errors.mock.callCount(), 1);
+  assert.deepStrictEqual(left(), ['config.json.moved', 'data']);
+  assert.strictEqual(read(path.join(dir, 'config.json.corrupt-1')).token, 'older');
+
+  locked.mock.restore();
+  await home.move(from, dir);
+  assert.deepStrictEqual(left(), []);
+  assert.deepStrictEqual(read(path.join(dir, 'data', 'tasks.json')), { tasks: [1] });
+
+  // Data that was not moved from here is left alone.
+  write(path.join(from, 'data', 'tasks.json'), { tasks: [2] });
+  await home.move(from, dir);
+  assert.deepStrictEqual(left(), ['data']);
+});
+
+test('settings: those of the folder that will be replaced come before the project\'s own', () => {
+  const old = path.join(base, 'old', 'runner');
+  write(path.join(old, 'config.json'), { deviceId: 'd_old' });
+  write(path.join(from, 'config.json'), { deviceId: 'd_project' });
+  assert.strictEqual(home.settings(from, dir, old).deviceId, 'd_old');
+  assert.strictEqual(home.settings(from, dir).deviceId, 'd_project');
+  write(path.join(dir, 'config.json'), { deviceId: 'd_home' });
+  assert.strictEqual(home.settings(from, dir, old).deviceId, 'd_home');
+});

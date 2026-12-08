@@ -16,8 +16,11 @@ if errorlevel 1 (
   echo Git is missing. Install it from https://git-scm.com/download/win
   set "missing=1"
 )
+rem The project folder Taskpilot was installed from before: if it has settings, they will be taken over.
+set "old="
+for /f "delims=" %%r in ('powershell -NoProfile -Command "Get-ScheduledTask 'Taskpilot Runner' -ErrorAction SilentlyContinue | ForEach-Object { $_.Actions[0].WorkingDirectory }"') do set "old=%%r"
 rem Started the way the runner starts it: that finds claude.exe, not the claude.cmd of an npm install.
-if not defined missing node -e "const c = require('./runner/home').settings('runner').claude; require('child_process').execFileSync(c.bin, [...c.prefixArgs, '--version'], { stdio: 'ignore' })" >nul 2>nul
+if not defined missing node -e "const c = require('./runner/home').settings('runner', undefined, process.env.old && process.env.old + '/runner').claude; require('child_process').execFileSync(c.bin, [...c.prefixArgs, '--version'], { stdio: 'ignore' })" >nul 2>nul
 if not defined missing if errorlevel 1 (
   echo Claude Code is missing. Run this in PowerShell, then run claude once and log in:  irm https://claude.ai/install.ps1 ^| iex
   set "missing=1"

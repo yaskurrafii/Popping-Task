@@ -364,3 +364,62 @@ test('-Remove stops the app and removes the task and the entry; it says so when 
   assert.strictEqual(code, 1, out);
   assert.ok(out.includes('may still be running. Another Taskpilot runner is still running (pid ' + process.pid + ')'), out);
 });
+
+test('-Remove works without node, with the folder and the port from the settings', WINDOWS, async () => {
+  const app = await install('my install');
+  const before = '$global:task = Task ' + quote(app.root) + " 'Ready'\n";
+  const remove = 'Remove-Runner ' + quote(app.root) + ' ' + quote(menuEntry()) + " ''";
+  let { code, out } = await withFakes(app, before + remove);
+  assert.strictEqual(code, 0, out);
+  assert.ok(out.includes('stay in ' + app.home), out);
+  const server = net.createServer();
+  await new Promise((r) => server.listen(app.port, '127.0.0.1', r));
+  cleanup.push(() => new Promise((r) => server.close(r)));
+  ({ code, out } = await withFakes(app, before + remove));
+  assert.strictEqual(code, 1, out);
+  assert.ok(out.includes('Port ' + app.port + ' is used by node'), out);
+
+  // The script itself, with a PATH that has no node.
+  ({ code, out } = await powershell(app, ['-Command', "$env:PATH = \"$env:SystemRoot\System32\"; function Get-ScheduledTask {}; & " + script(app, 'install-autostart.ps1') + ' -Role runner -Remove -DryRun']));
+  assert.strictEqual(code, 0, out);
+  assert.match(out, /Would stop and remove task/);
+  ({ code, out } = await powershell(app, ['-Command', "$env:PATH = \"$env:SystemRoot\System32\"; function Get-ScheduledTask {}; & " + script(app, 'install-autostart.ps1') + ' -Role runner -DryRun']));
+  assert.strictEqual(code, 1, out);
+});
+
+test('the administrator hint does not name a folder that is gone', WINDOWS, async () => {
+  const app = await install('my install');
+  const gone = path.join(base, 'gone');
+  const { code, out } = await withFakes(app, '$global:task = Task ' + quote(gone) + " 'Ready'; $global:fail = 'register'\n" + INSTALL(app));
+  assert.strictEqual(code, 1, out);
+  const hint = out.slice(out.indexOf('as administrator'));
+  assert.ok(hint.includes("Unregister-ScheduledTask -TaskName 'Taskpilot Runner' -Confirm:$false"), out);
+  assert.ok(!hint.split('task: ')[0].includes(gone), out);
+});
+
+test('install-device.cmd checks the claude of the older folder whose settings it takes over', WINDOWS, async () => {
+  const app = await install('new copy');
+  fs.rmSync(path.join(app.home, 'config.json'));
+  fs.copyFileSync(path.join(ROOT, 'install-device.cmd'), path.join(app.root, 'install-device.cmd'));
+  const old = path.join(base, 'old copy');
+  const claude = path.join(base, 'claude.js');
+  fs.writeFileSync(claude, '');
+  fs.mkdirSync(path.join(old, 'runner'), { recursive: true });
+  // Stands in for PowerShell: names the old folder, and is the end of the script when it would install.
+  const bin = path.join(base, 'bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'powershell.cmd'), '@echo off\r\nif "%~2"=="-Command" (echo ' + old + ') else (echo WOULD INSTALL)\r\n');
+  const git = path.dirname(execFileSync('where', ['git'], { windowsHide: true }).toString().split(/\r?\n/)[0]);
+  const env = { ...process.env, TASKPILOT_HOME: app.home };
+  for (const k of Object.keys(env)) if (/^path$/i.test(k)) delete env[k];
+  env.Path = [bin, path.dirname(process.execPath), git, path.join(process.env.SystemRoot, 'System32')].join(';');
+  const run = (prefixArgs) => new Promise((resolve) => {
+    fs.writeFileSync(path.join(old, 'runner', 'config.json'), JSON.stringify({ claude: { bin: process.execPath, prefixArgs } }));
+    const child = execFile(process.env.ComSpec, ['/d', '/c', '.\\install-device.cmd', '-DryRun'], { cwd: app.root, env, windowsHide: true }, (err, stdout, stderr) => resolve(stdout + stderr));
+    child.stdin.end();
+  });
+  assert.match(await run([claude]), /WOULD INSTALL/);
+  const out = await run([path.join(base, 'missing.js')]);
+  assert.match(out, /Claude Code is missing/);
+  assert.doesNotMatch(out, /WOULD INSTALL/);
+});

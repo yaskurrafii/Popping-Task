@@ -13,6 +13,7 @@ const { createAuth } = require('./auth');
 const devices = require('./devices');
 const { applyEvent, waitForFolderResult, clearFolderWaiters } = require('./events');
 const scheduler = require('./scheduler');
+const boards = require('./boards');
 
 const WEB = path.join(ROOT, 'web');
 const MIME = {
@@ -82,7 +83,7 @@ function stateBody() {
       const d = f.deviceId && devices.get(f.deviceId);
       return d && d.removed ? Object.assign({}, f, { deviceRemoved: true }) : f;
     }),
-    boards: db.boards,
+    boards: db.boards.map(boards.view),
     devices: devices.publicList(),
     tasks: db.tasks.map((t) => Object.assign({}, t, {
       waiting: scheduler.waitingNote(t, now),
@@ -191,6 +192,13 @@ function validFolderIds(ids) {
   return Array.from(new Set(ids.filter((id) => store.folder(id))));
 }
 
+// Folder ids for a board of the viewing device: all of them must be this device's own folders.
+function ownFolderIds(viewer, ids) {
+  const folderIds = validFolderIds(ids);
+  if (folderIds.some((id) => store.folder(id).deviceId !== viewer.deviceId)) throw bad('Pick folders from this device');
+  return folderIds;
+}
+
 // ---------- routes ----------
 
 const routes = [];
@@ -214,13 +222,15 @@ route('GET', /^\/api\/events$/, (req, res) => {
 });
 
 route('POST', /^\/api\/folders$/, async (req) => {
+  boards.requireOwner(req.viewer, req.viewer.deviceId);
   const body = await readBody(req);
-  return { folder: await addFolder(body.deviceId, body.input) };
+  return { folder: await addFolder(req.viewer.deviceId, body.input) };
 });
 
 route('PATCH', /^\/api\/folders\/([\w-]+)$/, async (req, res, m) => {
   const f = store.folder(m[1]);
   if (!f) throw new HttpError(404, 'Folder not found');
+  boards.requireOwner(req.viewer, f.deviceId);
   const body = await readBody(req);
   const name = str(body.name, 60);
   if (name) f.name = name;
@@ -231,6 +241,7 @@ route('PATCH', /^\/api\/folders\/([\w-]+)$/, async (req, res, m) => {
 route('DELETE', /^\/api\/folders\/([\w-]+)$/, (req, res, m) => {
   const f = store.folder(m[1]);
   if (!f) throw new HttpError(404, 'Folder not found');
+  boards.requireOwner(req.viewer, f.deviceId);
   const busy = store.db.tasks.some((t) => (t.status === 'doing' || t.status === 'paused') && (t.folderIds || []).includes(f.id));
   if (busy) throw bad('An agent is working in this folder right now');
   store.db.folders.splice(store.db.folders.indexOf(f), 1);
@@ -240,12 +251,13 @@ route('DELETE', /^\/api\/folders\/([\w-]+)$/, (req, res, m) => {
 });
 
 route('POST', /^\/api\/boards$/, async (req) => {
+  boards.requireOwner(req.viewer, req.viewer.deviceId);
   const body = await readBody(req);
   const name = str(body.name, 60);
-  const folderIds = validFolderIds(body.folderIds);
   if (!name) throw bad('Give the board a name');
+  const folderIds = ownFolderIds(req.viewer, body.folderIds);
   if (!folderIds.length) throw bad('Pick at least one folder');
-  const board = { id: store.id('b'), name, folderIds, createdAt: Date.now() };
+  const board = { id: store.id('b'), name, deviceId: req.viewer.deviceId, folderIds, createdAt: Date.now() };
   store.db.boards.push(board);
   store.save();
   return { board };
@@ -254,13 +266,14 @@ route('POST', /^\/api\/boards$/, async (req) => {
 route('PATCH', /^\/api\/boards\/([\w-]+)$/, async (req, res, m) => {
   const b = store.board(m[1]);
   if (!b) throw new HttpError(404, 'Board not found');
+  boards.requireOwner(req.viewer, b.deviceId);
   const body = await readBody(req);
   if (body.name !== undefined) {
     const name = str(body.name, 60);
     if (!name) throw bad('Give the board a name');
     b.name = name;
   }
-  if (body.folderIds !== undefined) b.folderIds = validFolderIds(body.folderIds);
+  if (body.folderIds !== undefined) b.folderIds = ownFolderIds(req.viewer, body.folderIds);
   store.save();
   return { board: b };
 });
@@ -268,6 +281,8 @@ route('PATCH', /^\/api\/boards\/([\w-]+)$/, async (req, res, m) => {
 route('DELETE', /^\/api\/boards\/([\w-]+)$/, (req, res, m) => {
   const b = store.board(m[1]);
   if (!b) throw new HttpError(404, 'Board not found');
+  const owner = b.deviceId && devices.get(b.deviceId);
+  if (!(owner && owner.removed)) boards.requireOwner(req.viewer, b.deviceId);
   if (store.db.tasks.some((t) => t.boardId === b.id && t.status === 'doing')) throw bad('An agent is still working on this board');
   for (const t of store.db.tasks.filter((x) => x.boardId === b.id)) removeTask(t);
   store.db.boards.splice(store.db.boards.indexOf(b), 1);
@@ -281,15 +296,13 @@ route('POST', /^\/api\/tasks$/, async (req) => {
   if (!b) throw bad('Board not found');
   const title = str(body.title, 4000);
   if (!title) throw bad('Describe the task first');
+  const owner = b.deviceId && devices.get(b.deviceId);
+  if (!owner) throw bad('Needs a device');
+  if (owner.removed) throw bad('Device removed');
   let folderIds = validFolderIds(body.folderIds).filter((id) => b.folderIds.includes(id));
   if (!folderIds.length) folderIds = b.folderIds.slice();
   if (!folderIds.length) throw bad('Connect a folder to this board first');
-  const folderDevices = folderIds.map((id) => store.folder(id).deviceId || null);
-  for (const did of folderDevices) {
-    const d = did && devices.get(did);
-    if (d && d.removed) throw bad("This folder's device was removed");
-  }
-  if (new Set(folderDevices).size > 1) throw bad('Pick folders from one device');
+  if (!devices.isOnline(owner)) throw new HttpError(409, owner.name + ' is offline');
   const model = ['default', 'opus', 'sonnet', 'haiku'].includes(body.model) ? body.model : 'default';
   const firstLine = title.split('\n')[0].slice(0, 140);
   const t = {
@@ -299,7 +312,7 @@ route('POST', /^\/api\/tasks$/, async (req) => {
     title: firstLine,
     details: title.length > firstLine.length ? title : '',
     folderIds,
-    deviceId: folderDevices[0],
+    deviceId: owner.id,
     model,
     agent: 'claude',
     status: 'queue',
@@ -359,6 +372,10 @@ route('POST', /^\/api\/tasks\/([\w-]+)\/(\w+)$/, async (req, res, m) => {
   const payload = name === 'start' ? null : FORWARD[name](body);
   const ok = GUARDS[name](t);
   if (ok !== true) throw bad(ok);
+  if (name === 'start' || name === 'retry' || name === 'requeue') {
+    const foreign = boards.foreignTask(t);
+    if (foreign) throw bad(foreign);
+  }
   const d = taskDevice(t);
   if (name === 'start') {
     t.hold = false;
@@ -566,6 +583,7 @@ async function createHub(opts) {
 
   store.load(dataDir);
   devices.reset();
+  boards.assignOwners();
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host, resolve);

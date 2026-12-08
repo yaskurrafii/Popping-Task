@@ -86,7 +86,7 @@ beforeEach(async () => {
   paired = (await hub.fetchJson('/runner/pair', { method: 'POST', body: { code, name: 'Laptop' } })).json;
   device = devices.get(paired.deviceId);
   hub.store.db.folders.push({ id: 'f_1', name: 'app', deviceId: device.id, path: repo });
-  hub.store.db.boards.push({ id: 'b_1', name: 'B', folderIds: ['f_1'] });
+  hub.store.db.boards.push({ id: 'b_1', name: 'B', deviceId: device.id, folderIds: ['f_1'] });
 
   argvLog = path.join(base, 'argv.log');
   stdinLog = path.join(base, 'stdin.log');

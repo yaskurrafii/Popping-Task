@@ -12,21 +12,34 @@ beforeEach(async () => {
 });
 afterEach(async () => { await hub.close(); });
 
+const tokens = {}; // deviceId -> device token
 async function pairDevice(name) {
   const { code } = (await hub.fetchJson('/api/devices/pair-code', { method: 'POST', cookie })).json;
   const dev = (await hub.fetchJson('/runner/pair', { method: 'POST', body: { code, name } })).json;
+  tokens[dev.deviceId] = dev.token;
   return hub.store.db.devices.find((d) => d.id === dev.deviceId);
 }
 function setup(device, extra) {
   const db = hub.store.db;
   const n = db.folders.length + 1;
   db.folders.push(Object.assign({ id: 'f_' + n, name: 'f' + n, path: '/f' + n, deviceId: device ? device.id : undefined }, extra));
-  db.boards.push({ id: 'b_' + n, name: 'b' + n, folderIds: ['f_' + n] });
+  db.boards.push({ id: 'b_' + n, name: 'b' + n, deviceId: device ? device.id : undefined, folderIds: ['f_' + n] });
   return { folderId: 'f_' + n, boardId: 'b_' + n };
 }
+// The hub refuses new tasks for an offline device, so the board's device is online for the call, on a
+// clock that runs 40 s behind: the scheduler tick that follows the call (real time) still sees it offline,
+// and the device's state is the one the test set up.
 async function newTask(boardId, title, folderIds) {
-  const r = await hub.fetchJson('/api/tasks', { method: 'POST', cookie, body: { boardId, title: title || 'Do it', folderIds } });
-  return r;
+  const d = hub.store.db.devices.find((x) => x.id === hub.store.board(boardId).deviceId);
+  const seen = d && d.lastSeenAt;
+  const behind = () => Date.now() - 40e3;
+  if (d) { devices.setNow(behind); d.lastSeenAt = behind(); }
+  try {
+    return await hub.fetchJson('/api/tasks', { method: 'POST', cookie, body: { boardId, title: title || 'Do it', folderIds } });
+  } finally {
+    devices.setNow(null);
+    if (d) d.lastSeenAt = seen;
+  }
 }
 const online = (d) => { d.lastSeenAt = Date.now(); };
 const cmds = (d) => (hub.store.db.commands && hub.store.db.commands[d.id]) || [];
@@ -115,17 +128,6 @@ test('held task is not dispatched until start clears hold', async () => {
   assert.strictEqual(cmds(d).length, 1);
 });
 
-test('task with folders from two devices is rejected with "Pick folders from one device"', async () => {
-  const a = await pairDevice('A');
-  const b = await pairDevice('B');
-  const s1 = setup(a);
-  const s2 = setup(b);
-  hub.store.db.boards.push({ id: 'b_mix', name: 'mix', folderIds: [s1.folderId, s2.folderId] });
-  const r = await newTask('b_mix', 'x', [s1.folderId, s2.folderId]);
-  assert.strictEqual(r.status, 400);
-  assert.strictEqual(r.json.error, 'Pick folders from one device');
-});
-
 test('answer to an offline device returns 409 "<name> is offline" and keeps the question', async () => {
   const d = await pairDevice('Laptop');
   const { boardId } = setup(d);
@@ -183,7 +185,7 @@ test('deleting a board removes its tasks and enqueues delete for each', async ()
   const { boardId } = setup(d);
   const t1 = (await newTask(boardId, 'a')).json.task.id;
   const t2 = (await newTask(boardId, 'b')).json.task.id;
-  const r = await hub.fetchJson('/api/boards/' + boardId, { method: 'DELETE', cookie });
+  const r = await hub.fetchJson('/api/boards/' + boardId, { method: 'DELETE', device: tokens[d.id] });
   assert.strictEqual(r.status, 200);
   assert.strictEqual(hub.store.db.tasks.length, 0);
   assert.deepStrictEqual(cmds(d).map((c) => c.taskId), [t1, t2]);
@@ -192,12 +194,18 @@ test('deleting a board removes its tasks and enqueues delete for each', async ()
 test('first pairing assigns legacy folders and tasks; doing becomes queue with sessionId kept', async () => {
   const db = hub.store.db;
   const { boardId } = setup(null);
-  const t1 = hub.store.task((await newTask(boardId, 'a')).json.task.id);
-  const t2 = hub.store.task((await newTask(boardId, 'b')).json.task.id);
-  t2.status = 'doing'; t2.sessionId = 'sess-1';
+  // tasks of the single-process Taskpilot: no device anywhere (the API refuses new ones on a board without one)
+  const old = (id, extra) => {
+    const t = Object.assign({ id, key: id, boardId, title: id, details: '', folderIds: ['f_1'], model: 'default', agent: 'claude', status: 'queue', createdAt: 1, log: [] }, extra);
+    db.tasks.push(t);
+    return t;
+  };
+  const t1 = old('t_a');
+  const t2 = old('t_b', { status: 'doing', sessionId: 'sess-1' });
   assert.strictEqual(scheduler.waitingNote(t1, Date.now()), 'Needs a device');
   const d = await pairDevice('Laptop');
   assert.strictEqual(db.folders[0].deviceId, d.id);
+  assert.strictEqual(hub.store.board(boardId).deviceId, d.id);
   assert.strictEqual(t1.deviceId, d.id);
   assert.strictEqual(t2.deviceId, d.id);
   assert.strictEqual(t2.status, 'queue');
@@ -216,7 +224,7 @@ test('removed device: its tasks show "Device removed" and new tasks on its folde
   assert.strictEqual(scheduler.waitingNote(t, Date.now()), 'Device removed');
   const r = await newTask(boardId, 'again');
   assert.strictEqual(r.status, 400);
-  assert.strictEqual(r.json.error, "This folder's device was removed");
+  assert.strictEqual(r.json.error, 'Device removed');
   const state = (await hub.fetchJson('/api/state', { cookie })).json;
   assert.strictEqual(state.folders[0].deviceRemoved, true);
   assert.strictEqual(state.tasks[0].waiting, 'Device removed');
@@ -367,7 +375,7 @@ test('pairing again with the old deviceId keeps the id, folders and tasks, with 
   assert.notStrictEqual(other.json.deviceId, 'd_unknown');
 });
 
-test('removing a device stops its doing and paused tasks, so its folder can be deleted', async () => {
+test('removing a device stops its doing and paused tasks, so its board can be deleted', async () => {
   const d = await pairDevice('Laptop');
   const { boardId, folderId } = setup(d);
   const doing = hub.store.task((await newTask(boardId, 'a')).json.task.id);
@@ -378,7 +386,7 @@ test('removing a device stops its doing and paused tasks, so its folder can be d
   paused.pause = { kind: 'network', until: null, note: 'Reconnecting' };
   // a paused task blocks the folder delete, like a doing one
   doing.status = 'review';
-  let r = await hub.fetchJson('/api/folders/' + folderId, { method: 'DELETE', cookie });
+  let r = await hub.fetchJson('/api/folders/' + folderId, { method: 'DELETE', device: tokens[d.id] });
   assert.strictEqual(r.status, 400);
   doing.status = 'doing';
   await hub.fetchJson('/api/devices/' + d.id, { method: 'DELETE', cookie });
@@ -388,8 +396,9 @@ test('removing a device stops its doing and paused tasks, so its folder can be d
     assert.strictEqual(t.pause, null);
   }
   assert.strictEqual(queued.status, 'queue');
+  // only the folder's own device may delete it, and a removed device has no token any more
   r = await hub.fetchJson('/api/folders/' + folderId, { method: 'DELETE', cookie });
-  assert.strictEqual(r.status, 200);
+  assert.strictEqual(r.status, 403);
   r = await hub.fetchJson('/api/boards/' + boardId, { method: 'DELETE', cookie });
   assert.strictEqual(r.status, 200);
 });

@@ -26,8 +26,9 @@ const post = async (body, headers) => {
 };
 async function makeTask(deviceId) {
   const f = hub.store.db.folders;
-  f.push({ id: 'f_x', name: 'x', path: '/x' });
-  hub.store.db.boards.push({ id: 'b_x', name: 'b', folderIds: ['f_x'] });
+  f.push({ id: 'f_x', name: 'x', deviceId: dev.deviceId, path: '/x' });
+  hub.store.db.boards.push({ id: 'b_x', name: 'b', deviceId: dev.deviceId, folderIds: ['f_x'] });
+  await fetch(hub.url + '/runner/ping', { headers: auth }); // online, or the hub refuses new tasks
   const r = await hub.fetchJson('/api/tasks', { method: 'POST', cookie, body: { boardId: 'b_x', title: 'T' } });
   const t = hub.store.task(r.json.task.id);
   t.deviceId = deviceId;

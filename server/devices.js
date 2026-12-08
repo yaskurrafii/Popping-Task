@@ -144,7 +144,8 @@ function moveTo(fromId, toId) {
   if (!to || to.removed) throw httpError(400, 'Pick a device to move to');
   if (to.id === from.id) throw httpError(400, 'Pick another device');
   if (!from.removed && isOnline(from)) throw httpError(409, from.name + ' is online. Remove it or wait until it is offline');
-  let folders = 0, tasks = 0;
+  let boards = 0, folders = 0, tasks = 0;
+  for (const b of store.db.boards) if (b.deviceId === from.id) { b.deviceId = to.id; boards++; }
   for (const f of store.db.folders) if (f.deviceId === from.id) { f.deviceId = to.id; folders++; }
   for (const t of store.db.tasks) {
     if (t.deviceId !== from.id) continue;
@@ -156,7 +157,7 @@ function moveTo(fromId, toId) {
     }
   }
   store.save();
-  return { folders, tasks };
+  return { boards, folders, tasks };
 }
 
 function get(id) {

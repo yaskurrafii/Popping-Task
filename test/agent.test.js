@@ -25,7 +25,7 @@ async function until(fn, ms = 15000) {
 
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, windowsHide: true }).toString().trim();
 
-let base, hub, cookie, runner, device;
+let base, hub, cookie, runner, device, paired;
 
 function writeScript(steps) {
   const file = path.join(base, 'script-' + Math.random().toString(36).slice(2) + '.json');
@@ -51,10 +51,10 @@ beforeEach(async () => {
   hub = await startHub({ password: 'pw' });
   cookie = await hub.login();
   const { code } = (await hub.fetchJson('/api/devices/pair-code', { method: 'POST', cookie })).json;
-  const paired = (await hub.fetchJson('/runner/pair', { method: 'POST', body: { code, name: 'Laptop' } })).json;
+  paired = (await hub.fetchJson('/runner/pair', { method: 'POST', body: { code, name: 'Laptop' } })).json;
   device = devices.get(paired.deviceId);
   hub.store.db.folders.push({ id: 'f_1', name: 'app', deviceId: device.id, path: repo });
-  hub.store.db.boards.push({ id: 'b_1', name: 'B', folderIds: ['f_1'] });
+  hub.store.db.boards.push({ id: 'b_1', name: 'B', deviceId: device.id, folderIds: ['f_1'] });
 
   runner = await startRunner({
     dir: path.join(base, 'runner'),
@@ -209,7 +209,7 @@ test('addFolder command: the runner inspects the folder and the hub records it',
   const other = path.join(base, 'repos', 'other');
   fs.mkdirSync(other);
   git(other, 'init', '-q', '-b', 'main');
-  const ok = await hub.fetchJson('/api/folders', { method: 'POST', cookie, body: { deviceId: device.id, input: other } });
+  const ok = await hub.fetchJson('/api/folders', { method: 'POST', device: paired.token, body: { input: other } });
   assert.strictEqual(ok.status, 200, JSON.stringify(ok.json));
   assert.strictEqual(ok.json.folder.name, 'other');
   assert.strictEqual(ok.json.folder.deviceId, device.id);
@@ -217,7 +217,7 @@ test('addFolder command: the runner inspects the folder and the hub records it',
   const local = JSON.parse(fs.readFileSync(path.join(base, 'runner', 'data', 'folders.json'), 'utf8'));
   assert.ok(local.some((f) => f.path.toLowerCase() === other.toLowerCase()));
 
-  const bad = await hub.fetchJson('/api/folders', { method: 'POST', cookie, body: { deviceId: device.id, input: path.join(base, 'elsewhere') } });
+  const bad = await hub.fetchJson('/api/folders', { method: 'POST', device: paired.token, body: { input: path.join(base, 'elsewhere') } });
   assert.strictEqual(bad.status, 400);
   assert.strictEqual(bad.json.error, 'That folder is outside the folders this device allows (' + path.join(base, 'repos') + ')');
 });

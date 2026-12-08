@@ -2,6 +2,7 @@
 // Hub scheduler: decides which queued task goes to which device runner.
 const store = require('./store');
 const devices = require('./devices');
+const boards = require('./boards');
 
 const DISPATCH_RETRY_MS = 60 * 1000;
 
@@ -70,15 +71,17 @@ function waitingNote(t, now) {
 
 // The first device to pair adopts every folder and task that has no device yet.
 function migrateOnPair(device) {
-  if ((store.db.devices || []).some((d) => d.id !== device.id)) return;
-  for (const f of store.db.folders) if (!f.deviceId) f.deviceId = device.id;
-  for (const t of store.db.tasks) {
-    if (t.deviceId) continue;
-    t.deviceId = device.id;
-    t.question = null; // the agent that asked it is gone
-    if (t.status === 'doing') { t.status = 'queue'; delete t.dispatchedAt; }
+  if (!(store.db.devices || []).some((d) => d.id !== device.id)) {
+    for (const f of store.db.folders) if (!f.deviceId) f.deviceId = device.id;
+    for (const t of store.db.tasks) {
+      if (t.deviceId) continue;
+      t.deviceId = device.id;
+      t.question = null; // the agent that asked it is gone
+      if (t.status === 'doing') { t.status = 'queue'; delete t.dispatchedAt; }
+    }
+    store.save();
   }
-  store.save();
+  boards.assignOwners(); // at every pairing: a board that waited for a device gets its owner now
 }
 
 module.exports = { tick, waitingNote, migrateOnPair, runPayload, taskSnapshot };

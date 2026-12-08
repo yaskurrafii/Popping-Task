@@ -1,6 +1,7 @@
 'use strict';
 // Applies runner events to hub state.
 const store = require('./store');
+const boards = require('./boards');
 const { RUNNER_TASK_FIELDS, STATUSES } = require('../shared/protocol');
 
 // Pending addFolder requests: reqId -> {deviceId, resolve, timer}. The folder.result event settles them.
@@ -145,6 +146,7 @@ function applyEvent(device, ev) {
       const patch = cleanPatch(ev.patch);
       if ('status' in patch) delete t.dispatchedAt;
       Object.assign(t, patch);
+      boards.failForeign(t); // a runner handing a foreign task back to the queue
       store.save();
       return;
     }

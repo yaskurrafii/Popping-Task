@@ -4,11 +4,7 @@
 const store = require('./store');
 const devices = require('./devices');
 
-function httpError(status, message) {
-  const e = new Error(message);
-  e.status = status;
-  return e;
-}
+const { httpError } = devices;
 
 // Only the device that owns a board or folder may change it.
 function requireOwner(viewer, deviceId) {
@@ -27,26 +23,48 @@ function view(board) {
   });
 }
 
-const foreignText = (deviceName) => "This task's folder belongs to " + deviceName + '. Create it again on a board there';
-
 // Why a task cannot run: its device is not the one that owns its board. Null when it is fine.
 function foreignTask(t) {
   const b = store.board(t.boardId);
   if (!b || !b.deviceId || !t.deviceId || t.deviceId === b.deviceId) return null;
   const d = devices.get(t.deviceId);
-  return foreignText(d ? d.name : 'another device');
+  return "This task's folder belongs to " + (d ? d.name : 'another device') + '. Create it again on a board there';
 }
 
-// Give every board an owner and take other devices' folders off it. Safe to run again: the second
-// run finds nothing to change.
+// A queued task that belongs to another device than its board's must not run: fail it with the reason
+// and drop its undelivered run commands. One place for the migration, the scheduler tick and runner
+// updates. A run the device already received may finish. Returns true when it failed the task.
+function failForeign(t) {
+  if (t.status !== 'queue') return false;
+  const reason = foreignTask(t);
+  if (!reason) return false;
+  Object.assign(t, { status: 'failed', error: reason });
+  delete t.dispatchedAt;
+  const q = store.db.commands && store.db.commands[t.deviceId];
+  if (q) store.db.commands[t.deviceId] = q.filter((c) => !(c.type === 'run' && c.taskId === t.id));
+  store.save();
+  return true;
+}
+
+// The owner of a board without one: the device of its first folder with a live device, else of its
+// first folder with any device, else the first device that is not removed.
+function pickOwner(b) {
+  const folders = b.folderIds.map(store.folder).filter((f) => f && f.deviceId);
+  const live = folders.find((f) => { const d = devices.get(f.deviceId); return d && !d.removed; });
+  if (live) return live.deviceId;
+  if (folders.length) return folders[0].deviceId;
+  const fallback = (store.db.devices || []).find((d) => !d.removed);
+  return fallback ? fallback.id : null;
+}
+
+// Give every board an owner and take other devices' folders off it; fail queued tasks that belong to
+// another device than their board. Safe to run again: the second run finds nothing to change.
 function assignOwners() {
   const db = store.db;
   let changed = false;
   for (const b of db.boards) {
     if (!b.deviceId) {
-      const first = b.folderIds.map(store.folder).find((f) => f && f.deviceId);
-      const fallback = (db.devices || []).find((d) => !d.removed);
-      const owner = first ? first.deviceId : fallback && fallback.id;
+      const owner = pickOwner(b);
       if (!owner) continue; // waits for the first pairing
       b.deviceId = owner;
       changed = true;
@@ -56,22 +74,16 @@ function assignOwners() {
     b.folderIds = b.folderIds.filter((id) => !foreign.some((f) => f.id === id));
     for (const t of db.tasks) {
       if (t.boardId !== b.id) continue;
-      const hit = foreign.filter((f) => (t.folderIds || []).includes(f.id));
-      if (!hit.length) continue;
-      for (const f of hit) {
+      for (const f of foreign.filter((x) => (t.folderIds || []).includes(x.id))) {
         const d = devices.get(f.deviceId);
         store.log(t, 'Note', 'Folder ' + f.name + ' belongs to ' + (d ? d.name : 'another device') + ' and was taken off this board');
-      }
-      if (t.status === 'queue') {
-        const d = devices.get(hit[0].deviceId);
-        Object.assign(t, { status: 'failed', error: foreignTask(t) || foreignText(d ? d.name : 'another device') });
-        delete t.dispatchedAt;
       }
     }
     changed = true;
   }
+  for (const t of db.tasks) if (failForeign(t)) changed = true;
   if (changed) store.save();
   return changed;
 }
 
-module.exports = { requireOwner, view, foreignTask, assignOwners };
+module.exports = { requireOwner, view, foreignTask, failForeign, assignOwners };

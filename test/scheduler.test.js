@@ -375,7 +375,7 @@ test('pairing again with the old deviceId keeps the id, folders and tasks, with 
   assert.notStrictEqual(other.json.deviceId, 'd_unknown');
 });
 
-test('removing a device stops its doing and paused tasks, so its board can be deleted', async () => {
+test('removing a device stops its doing and paused tasks, so its folder can be deleted', async () => {
   const d = await pairDevice('Laptop');
   const { boardId, folderId } = setup(d);
   const doing = hub.store.task((await newTask(boardId, 'a')).json.task.id);
@@ -396,9 +396,8 @@ test('removing a device stops its doing and paused tasks, so its board can be de
     assert.strictEqual(t.pause, null);
   }
   assert.strictEqual(queued.status, 'queue');
-  // only the folder's own device may delete it, and a removed device has no token any more
   r = await hub.fetchJson('/api/folders/' + folderId, { method: 'DELETE', cookie });
-  assert.strictEqual(r.status, 403);
+  assert.strictEqual(r.status, 200);
   r = await hub.fetchJson('/api/boards/' + boardId, { method: 'DELETE', cookie });
   assert.strictEqual(r.status, 200);
 });

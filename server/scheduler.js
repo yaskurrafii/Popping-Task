@@ -34,6 +34,7 @@ function tick(now) {
   now = now === undefined ? Date.now() : now;
   const tasks = store.db.tasks;
   let dispatched = false;
+  for (const t of tasks) boards.failForeign(t); // never dispatch a task of another device than its board's
   for (const d of store.db.devices || []) {
     if (d.removed || limitActive(d, now) || !devices.isOnline(d, now)) continue;
     const mine = tasks.filter((t) => t.deviceId === d.id);

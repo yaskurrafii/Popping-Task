@@ -359,3 +359,116 @@ test('the live stream pushes board.online when the device goes offline', async (
     await done;
   }
 });
+
+// A task of device B on a board of device A, as an old mixed board leaves it.
+function foreignOn(board, a, b, status, extra) {
+  const fb = hub.store.folder('f_fb') || folder(b, 'fb');
+  const t = Object.assign({ id: 't_' + status + Math.random().toString(36).slice(2, 6), key: 'T', boardId: board.id, title: 'x', details: '', folderIds: [fb.id],
+    deviceId: b.deviceId, model: 'default', agent: 'claude', status, createdAt: 1, log: [] }, extra);
+  hub.store.db.tasks.push(t);
+  return t;
+}
+const reasonFor = (name) => "This task's folder belongs to " + name + '. Create it again on a board there';
+
+test('failing a foreign queued task drops its undelivered run command, others stay', async () => {
+  const a = await device('Laptop');
+  const b = await device('Desktop');
+  const bd = await board(a, 'B', [folder(a, 'fa').id]);
+  const t = foreignOn(bd, a, b, 'queue', { dispatchedAt: Date.now() });
+  const other = foreignOn(bd, a, b, 'queue', { dispatchedAt: Date.now() });
+  devices.enqueue(b.deviceId, { type: 'run', taskId: t.id, payload: {} });
+  devices.enqueue(b.deviceId, { type: 'run', taskId: other.id, payload: {} });
+  devices.enqueue(b.deviceId, { type: 'nudge', taskId: t.id, payload: {} });
+  assert.strictEqual(boards.failForeign(t), true);
+  assert.deepStrictEqual(hub.store.db.commands[b.deviceId].map((c) => [c.type, c.taskId]), [['run', other.id], ['nudge', t.id]]);
+  assert.strictEqual(t.dispatchedAt, undefined);
+  assert.strictEqual(t.error, reasonFor('Desktop'));
+});
+
+test('the migration fails a queued foreign task even when its folder is not on the board any more', async () => {
+  const a = await device('Laptop');
+  const b = await device('Desktop');
+  const bd = await board(a, 'B', [folder(a, 'fa').id]);
+  const t = foreignOn(bd, a, b, 'queue');
+  const running = foreignOn(bd, a, b, 'doing');
+  assert.deepStrictEqual(hub.store.board(bd.id).folderIds, ['f_fa']);
+  assert.strictEqual(boards.assignOwners(), true);
+  assert.strictEqual(t.status, 'failed');
+  assert.strictEqual(t.error, reasonFor('Desktop'));
+  assert.strictEqual(running.status, 'doing');
+  assert.strictEqual(boards.assignOwners(), false);
+});
+
+test('scheduler.tick fails a foreign queued task instead of dispatching it', async () => {
+  const a = await device('Laptop');
+  const b = await device('Desktop');
+  const bd = await board(a, 'B', [folder(a, 'fa').id]);
+  const t = foreignOn(bd, a, b, 'queue');
+  scheduler.tick(Date.now());
+  assert.strictEqual(t.status, 'failed');
+  assert.strictEqual(t.error, reasonFor('Desktop'));
+  assert.deepStrictEqual((hub.store.db.commands || {})[b.deviceId] || [], []);
+});
+
+test('a runner handing a foreign running task back to the queue fails it', async () => {
+  const a = await device('Laptop');
+  const b = await device('Desktop');
+  const bd = await board(a, 'B', [folder(a, 'fa').id]);
+  const t = foreignOn(bd, a, b, 'doing');
+  require('../server/events').applyEvent(hub.store.db.devices.find((d) => d.id === b.deviceId), { type: 'task.update', taskId: t.id, patch: { status: 'queue' } });
+  assert.strictEqual(t.status, 'failed');
+  assert.strictEqual(t.error, reasonFor('Desktop'));
+});
+
+test('a foreign running task can still be answered and reach review through events', async () => {
+  const a = await device('Laptop');
+  const b = await device('Desktop');
+  const bd = await board(a, 'B', [folder(a, 'fa').id]);
+  const t = foreignOn(bd, a, b, 'doing', { question: { id: 'q1', text: 'Why?' } });
+  const r = await api('/api/tasks/' + t.id + '/answer', { method: 'POST', cookie, body: { text: 'because' } });
+  assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+  assert.deepStrictEqual(hub.store.db.commands[b.deviceId].map((c) => c.type), ['answer']);
+  const post = await fetch(hub.url + '/runner/events', {
+    method: 'POST', headers: { authorization: 'Bearer ' + b.token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ events: [{ seq: 1, type: 'task.update', taskId: t.id, patch: { status: 'review' } }] })
+  });
+  assert.strictEqual(post.status, 200);
+  assert.strictEqual(t.status, 'review');
+  assert.strictEqual(t.deviceId, b.deviceId);
+});
+
+test('a refused PATCH of a board does not rename it', async () => {
+  const a = await device('Laptop');
+  const b = await device('Desktop');
+  const bd = await board(a, 'Keep', [folder(a, 'fa').id]);
+  const fb = folder(b, 'fb');
+  const r = await api('/api/boards/' + bd.id, { method: 'PATCH', device: a.token, body: { name: 'Renamed', folderIds: [fb.id] } });
+  assert.strictEqual(r.status, 400);
+  assert.strictEqual(r.json.error, 'Pick folders from this device');
+  assert.strictEqual(hub.store.board(bd.id).name, 'Keep');
+  assert.deepStrictEqual(hub.store.board(bd.id).folderIds, ['f_fa']);
+});
+
+test('owner choice prefers a folder whose device is not removed', async () => {
+  const c = await device('Gone');
+  const a = await device('Laptop');
+  const fc = folder(c, 'fc');
+  const fa = folder(a, 'fa');
+  await api('/api/devices/' + c.deviceId, { method: 'DELETE', cookie });
+  hub.store.db.boards.push({ id: 'b_old', name: 'Old', folderIds: [fc.id, fa.id], createdAt: 1 });
+  const t = { id: 't_a', key: 'T', boardId: 'b_old', title: 'x', details: '', folderIds: [fa.id], deviceId: a.deviceId, model: 'default', agent: 'claude', status: 'queue', createdAt: 1, log: [] };
+  hub.store.db.tasks.push(t);
+  boards.assignOwners();
+  assert.strictEqual(hub.store.board('b_old').deviceId, a.deviceId);
+  assert.deepStrictEqual(hub.store.board('b_old').folderIds, [fa.id]);
+  assert.strictEqual(t.status, 'queue');
+  assert.deepStrictEqual(t.log, []);
+});
+
+test('a removed device\'s folder can be deleted by a remote; a live one only by its device', async () => {
+  const a = await device('Laptop');
+  const f = folder(a, 'fa');
+  assert.strictEqual((await api('/api/folders/' + f.id, { method: 'DELETE', cookie })).status, 403);
+  await api('/api/devices/' + a.deviceId, { method: 'DELETE', cookie });
+  assert.strictEqual((await api('/api/folders/' + f.id, { method: 'DELETE', cookie })).status, 200);
+});

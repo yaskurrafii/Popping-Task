@@ -226,4 +226,4 @@ function ack(deviceId, ids) {
   if (keep.length !== q.length) { store.db.commands[deviceId] = keep; store.save(); }
 }
 
-module.exports = { enqueue, pollCommands, releasePolls, ack, setNow, reset, createPairCode, pair, register, byToken, authRunner, isOnline, publicList, remove, moveTo, get };
+module.exports = { httpError, enqueue, pollCommands, releasePolls, ack, setNow, reset, createPairCode, pair, register, byToken, authRunner, isOnline, publicList, remove, moveTo, get };

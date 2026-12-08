@@ -241,7 +241,8 @@ route('PATCH', /^\/api\/folders\/([\w-]+)$/, async (req, res, m) => {
 route('DELETE', /^\/api\/folders\/([\w-]+)$/, (req, res, m) => {
   const f = store.folder(m[1]);
   if (!f) throw new HttpError(404, 'Folder not found');
-  boards.requireOwner(req.viewer, f.deviceId);
+  const owner = f.deviceId && devices.get(f.deviceId);
+  if (!(owner && owner.removed)) boards.requireOwner(req.viewer, f.deviceId);
   const busy = store.db.tasks.some((t) => (t.status === 'doing' || t.status === 'paused') && (t.folderIds || []).includes(f.id));
   if (busy) throw bad('An agent is working in this folder right now');
   store.db.folders.splice(store.db.folders.indexOf(f), 1);
@@ -268,12 +269,11 @@ route('PATCH', /^\/api\/boards\/([\w-]+)$/, async (req, res, m) => {
   if (!b) throw new HttpError(404, 'Board not found');
   boards.requireOwner(req.viewer, b.deviceId);
   const body = await readBody(req);
-  if (body.name !== undefined) {
-    const name = str(body.name, 60);
-    if (!name) throw bad('Give the board a name');
-    b.name = name;
-  }
-  if (body.folderIds !== undefined) b.folderIds = ownFolderIds(req.viewer, body.folderIds);
+  const name = body.name === undefined ? b.name : str(body.name, 60);
+  if (!name) throw bad('Give the board a name');
+  const folderIds = body.folderIds === undefined ? b.folderIds : ownFolderIds(req.viewer, body.folderIds);
+  b.name = name;
+  b.folderIds = folderIds;
   store.save();
   return { board: b };
 });

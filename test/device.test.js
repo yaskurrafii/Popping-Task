@@ -45,7 +45,7 @@ async function until(fn, ms = 15000) {
     if (await fn()) return;
     await new Promise((r) => setTimeout(r, 20));
   }
-  throw new Error('timed out waiting for condition');
+  throw new Error('timed out waiting for ' + fn);
 }
 
 const WINDOWS = { skip: process.platform !== 'win32' && 'needs Windows file locks' };
@@ -679,6 +679,7 @@ test('a process left behind by a commit hook does not hold up pairing again, and
   await pairOk(app);
   assert.ok(Date.now() - from < 18000, 'took ' + (Date.now() - from) + ' ms');
   assert.ok(left.alive(), 'the process was really left behind');
+  await until(() => localTasks()[0].status === 'failed'); // saved in the background
   const before = localTasks();
   await new Promise((done) => setTimeout(done, 2000));
   assert.deepStrictEqual(localTasks(), before);
@@ -736,11 +737,13 @@ test('a new pairing fails unfinished tasks with "Device removed", also when the 
   assert.strictEqual(localTasks()[0].status, 'doing');
   await pairOk(app);
   const failed = [['T-1', 'failed', 'Device removed', false], ['T-2', 'failed', 'Device removed', false], ['T-3', 'failed', 'Device removed', false], ['T-4', 'review', null, false], ['T-5', 'failed', 'Other', false]];
+  await until(() => outcome()[0][1] === 'failed'); // saved in the background
+  await app.stop();
   assert.deepStrictEqual(outcome(), failed);
   assert.strictEqual(localTasks()[0].sessionId, 's-old');
   assert.ok(!fs.readFileSync(process.env.FAKE_CLAUDE_ARGV_LOG, 'utf8').includes('--resume'));
+  app = await start(); // the same pairing again
   await app.stop();
-  await start(); // the same pairing again
   assert.deepStrictEqual(outcome(), failed);
 });
 
@@ -1100,11 +1103,12 @@ test('a folder that is not allowed: the error names the setting and the settings
 test('the console output of the app is also in device.log, without the token and the password', async () => {
   const port = await freePort();
   const root = install(port);
-  const log = () => fs.readFileSync(path.join(dir, 'device.log'), 'utf8');
+  const file = path.join(dir, 'device.log');
+  const log = () => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '');
   const app = run(root);
   const url = 'http://127.0.0.1:' + port;
   await until(() => app.out.includes(url));
-  assert.ok(log().includes('Taskpilot is running at ' + url));
+  await until(() => log().includes('Taskpilot is running at ' + url)); // printed first, then logged
   await pairOk({ url });
   await until(online);
   const { token, deviceId } = saved();

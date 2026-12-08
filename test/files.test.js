@@ -7,18 +7,39 @@ const os = require('os');
 const path = require('path');
 const files = require('../runner/files');
 
-let dir, locked;
+let dir, locked, refused;
 beforeEach((t) => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-files-'));
   locked = new Map(); // file name -> error code
+  refused = 0; // how often the writer tried to replace a locked file
   const rename = fs.renameSync;
   t.mock.method(fs, 'renameSync', (from, to) => {
     const code = locked.get(path.basename(to));
-    if (code) throw Object.assign(new Error(code), { code });
+    if (code) {
+      refused++;
+      throw Object.assign(new Error(code), { code });
+    }
     return rename(from, to);
   });
 });
-afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+afterEach(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+
+// One flush takes 10 ms on an idle disk and seconds on a busy one, so a test waits for what the writer has
+// done, never for a time in which it should have done it.
+async function until(fn, ms = 30000) {
+  for (const end = Date.now() + ms; Date.now() < end;) {
+    if (fn()) return;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  throw new Error('timed out waiting for ' + fn + '; refused ' + refused + ' times, files: ' + fs.readdirSync(dir).join(', '));
+}
+
+// The prototype of the handles that the writer flushes.
+async function handleProto() {
+  const handle = await fs.promises.open(path.join(dir, 'x'), 'w');
+  await handle.close();
+  return Object.getPrototypeOf(handle);
+}
 
 const read = (f) => (fs.existsSync(path.join(dir, f)) ? fs.readFileSync(path.join(dir, f), 'utf8') : null);
 
@@ -35,8 +56,8 @@ for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
     a.write('2', () => saved.push(2));
     a.write('3', () => saved.push(3));
     assert.strictEqual(await group.saved(120), false);
+    await until(() => group.problem && group.problem.code === code);
     assert.strictEqual(read('a'), '1');
-    assert.strictEqual(group.problem.code, code);
     locked.clear();
     assert.strictEqual(await group.saved(), true);
     assert.strictEqual(read('a'), '3');
@@ -54,9 +75,12 @@ test('a file waits for the ones opened before it, not for the ones after it', as
   b.write('b1');
   a.write('a1');
   assert.strictEqual(await group.saved(150), false);
+  await until(() => refused);
   assert.deepStrictEqual([read('a'), read('b')], ['a1', null]);
   c.write('c2');
+  const before = refused;
   assert.strictEqual(await group.saved(150), false);
+  await until(() => refused >= before + 2); // a round that had begun before c2 can be the first
   assert.strictEqual(read('c'), 'c1');
   locked.clear();
   await group.saved();
@@ -68,7 +92,7 @@ test('another error is logged once and tried again too', async () => {
   const group = files.create({ error: (m) => errors.push(m) });
   locked.set('a', 'ENOSPC');
   group.open(path.join(dir, 'a')).write('1');
-  assert.strictEqual(await group.saved(2300), false);
+  await until(() => refused >= 3);
   assert.strictEqual(errors.length, 1);
   assert.match(errors[0], /could not write a, keeping the data in memory/);
   locked.clear();
@@ -98,9 +122,7 @@ test('readJson: undefined without a file, a byte order mark is fine, invalid JSO
 
 test('the new content is flushed before the rename, and the rename before it counts as saved', async (t) => {
   const order = [];
-  const handle = await fs.promises.open(path.join(dir, 'x'), 'w');
-  const proto = Object.getPrototypeOf(handle);
-  await handle.close();
+  const proto = await handleProto();
   const sync = proto.sync;
   t.mock.method(proto, 'sync', function () { order.push('flush'); return sync.call(this); });
   const rename = fs.renameSync;
@@ -138,26 +160,34 @@ test('a burst is written in a few rounds without blocking; what one round holds 
 test('saved() waits for what was written before it, not for what keeps coming', async () => {
   const group = files.create();
   const a = group.open(path.join(dir, 'a'));
-  let on = true;
+  let rounds = 0;
   let n = 0;
-  const more = () => { if (on) { a.write(String(++n)); setImmediate(more); } };
+  const more = () => { if (rounds < 10) { a.write(String(++n), () => rounds++); setImmediate(more); } };
   more();
   const at = n;
-  assert.strictEqual(await group.saved(5000), true);
+  assert.strictEqual(await group.saved(), true);
+  assert.ok(rounds < 10, 'it waited until nothing came any more');
   assert.ok(Number(read('a')) >= at);
-  on = false;
+  rounds = 10;
   await group.saved();
 });
 
-test('close during a round: the file is not replaced any more', async () => {
+test('close during a round: the file is not replaced any more', async (t) => {
   const group = files.create();
   const a = group.open(path.join(dir, 'a'));
   a.write('1');
   await group.saved();
+  const proto = await handleProto();
+  const sync = proto.sync;
+  let flushed = false;
+  t.mock.method(proto, 'sync', async function () {
+    group.close();
+    await sync.call(this);
+    flushed = true;
+  });
   a.write('2');
-  await new Promise((r) => setImmediate(r)); // the round has begun
-  group.close();
-  await new Promise((r) => setTimeout(r, 200));
+  await until(() => flushed); // the rename would follow at once
+  assert.strictEqual(read('a.tmp'), '2');
   assert.strictEqual(read('a'), '1');
 });
 

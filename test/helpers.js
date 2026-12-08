@@ -64,8 +64,10 @@ async function startHub(opts = {}) {
 
 // Hold a file open the way another Windows program (OneDrive, a virus scanner) does: it cannot be
 // replaced, and with share 'None' not be read either. Resolves to a function that lets go.
+// While the app is still flushing the file it cannot be opened like that, so this tries for 30 s.
 async function holdFile(file, share = 'Read') {
-  const script = "$f = [IO.File]::Open($env:HOLD_FILE, 'Open', 'Read', '" + share + "'); 'held'; [void][Console]::In.ReadLine(); $f.Close()";
+  const script = "for ($n = 0; -not $f; $n++) { try { $f = [IO.File]::Open($env:HOLD_FILE, 'Open', 'Read', '" + share + "') } " +
+    "catch { if ($n -ge 600) { throw }; Start-Sleep -Milliseconds 50 } }; 'held'; [void][Console]::In.ReadLine(); $f.Close()";
   const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { env: { ...process.env, HOLD_FILE: file }, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
   const exited = new Promise((r) => child.on('close', r));
   await new Promise((resolve, reject) => { child.stdout.once('data', resolve); child.once('close', () => reject(new Error('could not hold ' + file))); });

@@ -67,13 +67,14 @@ test('config: defaults, save and load round trip', () => {
   assert.strictEqual(again.maxConcurrent, 2);
 });
 
-test('outbox: seq increases, survives restart, ackUpTo drops delivered events', () => {
+test('outbox: seq increases, survives restart, ackUpTo drops delivered events', async () => {
   const file = path.join(tmp('tp-ob-'), 'sub', 'outbox.json');
   const a = outboxLib.create(file);
   assert.strictEqual(a.push({ type: 'task.log' }), 1);
   assert.strictEqual(a.push({ type: 'task.log' }), 2);
   a.ackUpTo(2);
   assert.strictEqual(a.size, 0);
+  await a.files.saved();
   const b = outboxLib.create(file);
   assert.strictEqual(b.push({ type: 'task.log' }), 3);
   assert.deepStrictEqual(b.pending().map((e) => e.seq), [3]);
@@ -130,6 +131,7 @@ test('events survive a runner restart and are delivered once', async () => {
     const file = path.join(tmp('tp-ob-'), 'outbox.json');
     const first = outboxLib.create(file);
     ['a', 'b', 'c'].forEach((x) => first.push(logEv(x)));
+    await first.files.saved();
     const restarted = outboxLib.create(file); // runner restarted before anything was sent
     assert.strictEqual(restarted.size, 3);
     const client = hubclient.create({
@@ -140,6 +142,7 @@ test('events survive a runner restart and are delivered once', async () => {
     await client.flush(); // nothing left, nothing duplicated
     assert.deepStrictEqual(t.log.map((e) => e.text), ['a', 'b', 'c']);
     assert.strictEqual(restarted.size, 0);
+    await restarted.files.saved();
     assert.strictEqual(outboxLib.create(file).size, 0);
   } finally { await hub.close(); }
 });
@@ -189,6 +192,7 @@ test('events are sent in batches of at most 100', async () => {
   try {
     const outbox = outboxLib.create(path.join(tmp('tp-ob-'), 'outbox.json'));
     for (let i = 0; i < 250; i++) outbox.push(logEv('e' + i));
+    await outbox.files.saved();
     const client = hubclient.create({
       cfg: { hubUrl: 'http://127.0.0.1:' + srv.address().port, token: 'x' }, outbox,
       onCommand: async () => {}, onRemoved() {}, backoff: FAST, ...silent
@@ -253,19 +257,24 @@ test('outbox lost: a new outbox has a new epoch, and the hub applies its events 
     const file = path.join(tmp('tp-ob-'), 'outbox.json');
     const first = outboxLib.create(file);
     assert.match(first.epoch, /^[0-9a-f]{16}$/);
+    await first.files.saved();
     assert.strictEqual(outboxLib.create(file).epoch, first.epoch, 'the epoch is kept with the outbox');
     ['a', 'b', 'c'].forEach((x) => first.push(logEv(x)));
+    await first.files.saved();
     const opts = { cfg: { hubUrl: hub.url, token: paired.token }, onCommand: async () => {}, onRemoved() {}, backoff: FAST, ...silent };
     await hubclient.create(Object.assign({ outbox: first }, opts)).flush();
     assert.strictEqual(devices.get(paired.deviceId).lastSeq, 3);
+    await first.files.saved();
 
     fs.rmSync(file); // the runner's data folder was wiped; the runner restarts
     const fresh = outboxLib.create(file);
     assert.notStrictEqual(fresh.epoch, first.epoch);
     assert.strictEqual(fresh.push(logEv('after restart')), 1);
+    await fresh.files.saved();
     await hubclient.create(Object.assign({ outbox: fresh }, opts)).flush();
     assert.deepStrictEqual(t.log.map((e) => e.text), ['a', 'b', 'c', 'after restart']);
     assert.strictEqual(devices.get(paired.deviceId).lastSeq, 1);
+    await fresh.files.saved();
 
     // a corrupted outbox starts a new epoch too
     fs.writeFileSync(file, '{not json');
@@ -275,6 +284,7 @@ test('outbox lost: a new outbox has a new epoch, and the hub applies its events 
     try { broken = outboxLib.create(file); } finally { console.error = origError; }
     assert.notStrictEqual(broken.epoch, fresh.epoch);
     broken.push(logEv('after corruption'));
+    await broken.files.saved();
     await hubclient.create(Object.assign({ outbox: broken }, opts)).flush();
     assert.strictEqual(t.log[t.log.length - 1].text, 'after corruption');
   } finally { await hub.close(); }

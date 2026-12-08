@@ -7,44 +7,39 @@ const crypto = require('crypto');
 const files = require('./files');
 const { RUNNER_TASK_FIELDS } = require('../shared/protocol');
 
+const RELEASED = 'Moved to another device. Click Retry to run it again';
 const KEEP_DELETED = 500;
 const MODELS = ['default', 'opus', 'sonnet', 'haiku'];
 const SESSION_RE = /^[0-9a-f-]{8,64}$/i;
 const validSession = (s) => typeof s === 'string' && SESSION_RE.test(s);
 const ADOPT_STATUSES = ['queue', 'doing', 'paused', 'review', 'done', 'failed'];
 
-function readJson(file, fallback) {
-  try { return files.readJson(file) || fallback; } catch (e) {
-    if (e.code) throw e; // locked or unreadable: starting empty would overwrite it
-    console.error('[runner] could not read ' + path.basename(file) + ', starting empty:', e.message);
-    return fallback;
-  }
-}
-
 const samePath = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
 const enc = (v) => (v === undefined ? undefined : JSON.stringify(v));
 
-function create(dir, outbox) {
+function create(dir, outbox, { error } = {}) {
   const tasksFile = path.join(dir, 'tasks.json');
   const foldersFile = path.join(dir, 'folders.json');
-  const saved = readJson(tasksFile, {});
+  const saved = files.readOrBackup(tasksFile, (v) => !!v && Array.isArray(v.tasks), error) || {};
   const db = {
-    tasks: Array.isArray(saved.tasks) ? saved.tasks : [],
+    tasks: saved.tasks || [],
     deleted: Array.isArray(saved.deleted) ? saved.deleted : [],
-    folders: readJson(foldersFile, [])
+    folders: files.readOrBackup(foldersFile, Array.isArray, error) || []
   };
   // After the outbox, so tasks.json never holds a change the hub will not be told about.
-  const foldersOut = outbox.files.open(foldersFile);
-  const tasksOut = outbox.files.open(tasksFile);
+  const foldersOut = outbox.files.open(foldersFile, { bak: true });
+  const tasksOut = outbox.files.open(tasksFile, { bak: true });
   const saveFolders = () => foldersOut.write(JSON.stringify(db.folders, null, 2));
-  // What the hub has been told, per task: field -> JSON. Saved tasks were already reported.
+  // What the hub has been told, per task: field -> JSON. Saved tasks were already reported, unless the
+  // outbox with the reports was lost: then the next save() reports them in full. Not the tasks that were
+  // released: the hub may know more about them.
   const sent = new Map();
   const snapshot = (t) => {
     const s = {};
     for (const k of RUNNER_TASK_FIELDS) s[k] = enc(t[k]);
     sent.set(t.id, s);
   };
-  db.tasks.forEach(snapshot);
+  for (const t of db.tasks) if (!outbox.fresh || t.released) snapshot(t);
 
   function save() {
     for (const t of db.tasks) {
@@ -109,13 +104,38 @@ function create(dir, outbox) {
 
   // Take over a task this runner has no record of, from the hub's snapshot (with its status).
   // t.adopted (local only) makes approve check the records with prepare before it merges anything.
+  // Also for a task that was released and came back: another device may have worked on it meanwhile, so
+  // the hub's records win. Only the session is this device's own.
   function adopt(p) {
+    const old = task(p.id);
+    if (old) {
+      if (typeof p.branch === 'string') old.branch = p.branch;
+      if (Array.isArray(p.worktrees) && p.worktrees.length) old.worktrees = p.worktrees.filter((w) => w && typeof w === 'object');
+      delete old.released;
+    }
     const t = upsert(p);
     if (ADOPT_STATUSES.includes(p.status)) t.status = p.status;
     t.adopted = true;
     snapshot(t); // these are the hub's own values: nothing to report back
     save();
     return t;
+  }
+
+  // The task belongs to another device now (see the release command). It must not be resumed here.
+  function release(t) {
+    t.released = true;
+    if (t.status === 'doing' || t.status === 'paused') {
+      Object.assign(t, { status: 'failed', error: RELEASED, question: null, pause: null });
+    }
+    for (const k of ['finishing', 'reconnect', 'limitRetry']) delete t[k];
+    save();
+  }
+
+  // The hub shows the task as `status`, which this device may have missed.
+  function setHubStatus(t, status) {
+    t.status = status;
+    if (!sent.has(t.id)) snapshot(t);
+    sent.get(t.id).status = enc(status);
   }
 
   // Remember the hub's id and name for a folder path (the hub assigns ids after addFolder answers).
@@ -154,7 +174,7 @@ function create(dir, outbox) {
     task,
     folder: (id) => db.folders.find((f) => f.id === id) || null,
     id: (prefix) => prefix + '_' + crypto.randomBytes(5).toString('hex'),
-    save, log, setQuestion, upsert, adopt, linkFolder, addFolderRecord, remove, markDeleted,
+    save, log, setQuestion, upsert, adopt, release, setHubStatus, linkFolder, addFolderRecord, remove, markDeleted,
     isDeleted: (id) => db.deleted.includes(id)
   };
 }

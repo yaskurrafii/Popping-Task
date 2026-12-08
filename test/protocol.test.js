@@ -105,7 +105,7 @@ test('task.log, task.question and device.status are applied', async () => {
   await post({ events: [
     { seq: 1, type: 'task.log', taskId: t.id, entry: { kind: 'Tool', text: 'ran it', mono: 'ls' } },
     { seq: 2, type: 'task.question', taskId: t.id, question: { id: 'q1', text: 'Why?' } },
-    { seq: 3, type: 'device.status', claudeOk: true, limit: null, maxConcurrent: 3, running: 1 }
+    { seq: 3, type: 'device.status', claudeOk: true, limit: null, maxConcurrent: 3 }
   ] });
   const last = t.log[t.log.length - 1];
   assert.strictEqual(last.kind, 'Tool');
@@ -114,7 +114,6 @@ test('task.log, task.question and device.status are applied', async () => {
   const d = hub.store.db.devices[0];
   assert.strictEqual(d.claudeOk, true);
   assert.strictEqual(d.maxConcurrent, 3);
-  assert.strictEqual(d.running, 1);
 });
 
 test('events for a task owned by another device are ignored', async () => {

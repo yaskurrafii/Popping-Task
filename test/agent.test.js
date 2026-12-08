@@ -13,6 +13,7 @@ const { startRunner } = require('../runner/index');
 
 const FAKE = path.join(__dirname, 'fixtures', 'fake-claude.js');
 const silent = { log() {}, error() {} };
+const HOW_TO_ALLOW = '. To allow more, change allowedRoots in config.json on the device and restart Taskpilot there';
 
 async function until(fn, ms = 15000) {
   const end = Date.now() + ms;
@@ -186,8 +187,8 @@ test('delete command removes the worktree and the local record', async () => {
   assert.ok(!runner.agent.isRunning(t.id));
   assert.ok(!fs.existsSync(wt), 'worktree removed');
   assert.ok(!git(repoDir(), 'worktree', 'list').includes('T-1'));
-  const saved = JSON.parse(fs.readFileSync(path.join(base, 'runner', 'data', 'tasks.json'), 'utf8'));
-  assert.ok(!saved.tasks.some((x) => x.id === t.id));
+  const saved = () => JSON.parse(fs.readFileSync(path.join(base, 'runner', 'data', 'tasks.json'), 'utf8'));
+  await until(() => !saved().tasks.some((x) => x.id === t.id));
 
   // a late `run` for the deleted task is ignored
   await runner.commands.handle({ id: 'c_late', type: 'run', taskId: t.id, payload: { task: { id: t.id, key: t.key, title: t.title, folderIds: ['f_1'], folders: [{ id: 'f_1', name: 'app', path: repoDir() }] } } });
@@ -202,7 +203,7 @@ test('a folder outside the allowed roots fails the task', async () => {
   hub.store.db.folders[0].path = outside;
   const t = await newTask('Sneaky');
   await until(() => t.status === 'failed');
-  assert.strictEqual(t.error, 'That folder is outside the folders this device allows (' + path.join(base, 'repos') + ')');
+  assert.strictEqual(t.error, 'That folder is outside the folders this device allows (' + path.join(base, 'repos') + ')' + HOW_TO_ALLOW);
 });
 
 test('addFolder command: the runner inspects the folder and the hub records it', async () => {
@@ -214,12 +215,13 @@ test('addFolder command: the runner inspects the folder and the hub records it',
   assert.strictEqual(ok.json.folder.name, 'other');
   assert.strictEqual(ok.json.folder.deviceId, device.id);
   assert.strictEqual(ok.json.folder.defaultBranch, 'main');
+  await until(() => fs.existsSync(path.join(base, 'runner', 'data', 'folders.json')));
   const local = JSON.parse(fs.readFileSync(path.join(base, 'runner', 'data', 'folders.json'), 'utf8'));
   assert.ok(local.some((f) => f.path.toLowerCase() === other.toLowerCase()));
 
   const bad = await hub.fetchJson('/api/folders', { method: 'POST', device: paired.token, body: { input: path.join(base, 'elsewhere') } });
   assert.strictEqual(bad.status, 400);
-  assert.strictEqual(bad.json.error, 'That folder is outside the folders this device allows (' + path.join(base, 'repos') + ')');
+  assert.strictEqual(bad.json.error, 'That folder is outside the folders this device allows (' + path.join(base, 'repos') + ')' + HOW_TO_ALLOW);
 });
 
 // A task as the hub stores it, with fields the hub could have got wrong (or been made to send).
@@ -289,7 +291,7 @@ test('a folder whose repo root is outside the allowed roots fails the task', asy
   hub.store.db.folders[0].path = path.join(big, 'sub');
   const t = await newTask('Too wide');
   await until(() => t.status === 'failed');
-  assert.strictEqual(t.error, 'That folder is outside the folders this device allows (' + path.join(base, 'repos') + ', ' + path.join(big, 'sub') + ')');
+  assert.strictEqual(t.error, 'That folder is outside the folders this device allows (' + path.join(base, 'repos') + ', ' + path.join(big, 'sub') + ')' + HOW_TO_ALLOW);
   assert.ok(!fs.existsSync(path.join(base, 'runner', '.taskpilot', 'worktrees', 'T-1')));
 });
 

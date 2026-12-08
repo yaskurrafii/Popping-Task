@@ -33,7 +33,8 @@ beforeEach(() => {
 });
 afterEach(() => { fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 }); });
 
-const outsideMessage = () => 'That folder is outside the folders this device allows (' + allowed + ')';
+const HOW_TO_ALLOW = '. To allow more, change allowedRoots in config.json on the device and restart Taskpilot there';
+const outsideMessage = () => 'That folder is outside the folders this device allows (' + allowed + ')' + HOW_TO_ALLOW;
 
 test('repo under allowed root is accepted', async () => {
   const repo = path.join(allowed, 'app');
@@ -93,5 +94,5 @@ test('a folder inside the root whose repo root is outside is rejected', async ()
   fs.mkdirSync(sub);
   const narrow = { allowedRoots: [sub] };
   await assert.rejects(folders.add(narrow, sub, { workspace }),
-    { message: 'That folder is outside the folders this device allows (' + sub + ')' });
+    { message: 'That folder is outside the folders this device allows (' + sub + ')' + HOW_TO_ALLOW });
 });

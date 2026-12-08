@@ -10,13 +10,10 @@ const DEVICE_REMOVED = 'Device removed';
 
 // Started with another token than last time: unfinished tasks fail instead of being resumed (Retry
 // continues their session). Without a record (an older install) the tasks are kept.
-function check({ dataDir, token, store, agent, group }) {
+function check({ dataDir, token, store, agent, group, error }) {
   const file = path.join(dataDir, 'pairing.json');
   const current = crypto.createHash('sha256').update(String(token)).digest('hex');
-  let last;
-  try { last = (files.readJson(file) || {}).token; } catch (e) {
-    if (!(e instanceof SyntaxError)) throw e;
-  }
+  const last = (files.readOrBackup(file, (v) => !!v && typeof v.token === 'string', error) || {}).token;
   if (last === current) return;
   if (last) {
     for (const t of store.db.tasks) {
@@ -27,7 +24,7 @@ function check({ dataDir, token, store, agent, group }) {
     }
   }
   // Opened after tasks.json, so it is only written once the failed tasks are on disk.
-  group.open(file).write(JSON.stringify({ token: current }));
+  group.open(file, { bak: true }).write(JSON.stringify({ token: current }));
 }
 
 module.exports = { check };

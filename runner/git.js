@@ -16,6 +16,7 @@ function git(args, cwd, { signal, ...opts } = {}) {
       if (err) {
         const msg = (stderr || err.message || '').toString().trim().split('\n').slice(-3).join(' ');
         const e = new Error(msg || 'git ' + args[0] + ' failed');
+        e.git = true;
         e.stderr = stderr;
         return reject(e);
       }

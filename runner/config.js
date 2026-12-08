@@ -1,9 +1,9 @@
 'use strict';
 // Runner settings, stored as JSON in <dir>/config.json (git-ignored: it holds the device token).
-const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const files = require('./files');
+const { readEnv } = require('../shared/env');
 
 const OPEN_WAIT_MS = 30000;
 
@@ -24,21 +24,6 @@ function defaults() {
 
 function file(dir) { return path.join(dir, 'config.json'); }
 
-// KEY=value lines of a .env file ({} when there is none).
-function readEnv(envFile) {
-  const out = {};
-  let text;
-  try { text = fs.readFileSync(envFile, 'utf8'); } catch (e) { return out; }
-  for (const raw of text.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (!line || line.startsWith('#')) continue;
-    const i = line.indexOf('=');
-    if (i < 0) continue;
-    out[line.slice(0, i).trim()] = line.slice(i + 1).trim().replace(/^(['"])(.*)\1$/, '$2');
-  }
-  return out;
-}
-
 // The runner settings the single-process Taskpilot read from .env.
 function seedFromEnv(cfg, envFile) {
   const env = readEnv(envFile);
@@ -49,22 +34,15 @@ function seedFromEnv(cfg, envFile) {
   if (env.CLAUDE_ALLOWED_TOOLS) cfg.allowedTools = env.CLAUDE_ALLOWED_TOOLS;
 }
 
-// Keep an unreadable config.json for inspection, once (it stays in place until the next save).
-function keepCorrupt(dir) {
-  const text = fs.readFileSync(file(dir));
-  const copies = fs.readdirSync(dir).filter((f) => f.startsWith('config.json.corrupt-'));
-  const same = copies.find((f) => text.equals(fs.readFileSync(path.join(dir, f))));
-  if (same) return same;
-  const name = 'config.json.corrupt-' + Date.now();
-  fs.writeFileSync(path.join(dir, name), text);
-  return name;
-}
+// Values that belong to this process: code can read them, but they are not saved.
+const setHidden = (cfg, key, value) => Object.defineProperty(cfg, key, { value, enumerable: false, configurable: true });
 
 // opts.envFile: when there is no config.json yet, start from the settings in that .env file.
 // A file that cannot be read now (locked) throws. One that is not valid JSON is kept as a copy, and
-// cfg.problem (not saved) says so.
+// cfg.problem (not saved) says so. There is no .bak file: an edit with a mistake must not be ignored.
+// cfg.file (not saved) is where the settings are, for messages.
 function load(dir, opts) {
-  const cfg = defaults();
+  const cfg = setHidden(defaults(), 'file', file(dir));
   let saved;
   try { saved = files.readJson(file(dir)); } catch (e) {
     if (e.code) throw e;
@@ -73,8 +51,8 @@ function load(dir, opts) {
   if (saved === undefined) {
     if (opts && opts.envFile) seedFromEnv(cfg, opts.envFile);
   } else if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {
-    const problem = 'config.json is damaged, so this device must be set up again. The old file was kept as ' + keepCorrupt(dir) + '.';
-    Object.defineProperty(cfg, 'problem', { value: problem, enumerable: false, configurable: true });
+    const problem = 'config.json is damaged, so this device must be set up again. The old file was kept as ' + files.keepDamaged(file(dir)) + '.';
+    setHidden(cfg, 'problem', problem);
     console.error('[runner] ' + problem);
   } else {
     merge(cfg, saved);

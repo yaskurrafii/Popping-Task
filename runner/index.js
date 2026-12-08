@@ -11,6 +11,7 @@ const config = require('./config');
 const files = require('./files');
 const home = require('./home');
 const lock = require('./lock');
+const logLib = require('./log');
 const outboxLib = require('./outbox');
 const hubclient = require('./hubclient');
 const localstore = require('./localstore');
@@ -40,6 +41,7 @@ async function pairInteractively(dir, cfg) {
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(body.error || 'The hub answered ' + res.status);
     Object.assign(cfg, { hubUrl, deviceName: name, token: body.token, deviceId: body.deviceId });
+    delete cfg.removed;
     await files.retryLocked(() => config.save(dir, cfg));
     console.log('Paired as "' + name + '".');
   } finally {
@@ -56,25 +58,30 @@ async function startRunner({ cfg, dir, onRemoved, clock, netCheck, legacyWorktre
   const unlock = await lock.take(dataDir);
   let asks = null;
   let pauser = null;
+  let login = null;
   let outbox, store, agent, commands;
+  const { error } = clientOpts;
   try {
     const old = home.oldFolders(dir);
     const workspace = [dir, ...old].map((d) => path.join(d, 'workspace'));
     const worktrees = [legacyWorktrees, ...old.flatMap((d) => [d, path.dirname(d)]).map((d) => path.join(d, '.taskpilot', 'worktrees'))];
-    outbox = outboxLib.create(path.join(dataDir, 'outbox.json'), { error: clientOpts.error });
-    store = localstore.create(dataDir, outbox);
+    outbox = outboxLib.create(path.join(dataDir, 'outbox.json'), { error });
+    store = localstore.create(dataDir, outbox, { error });
     agent = agentLib.create({ cfg, store, tpDir: path.join(dir, '.taskpilot'), workspace, clock, legacyWorktrees: worktrees, exitWait });
     pauser = recovery.createPauser({ store, agent, cfg, outbox, clock, netCheck });
     agent.setPauser(pauser);
-    commands = commandsLib.create({ cfg, store, agent, outbox, dataDir, workspace, pauser });
+    login = recovery.createLogin({ cfg, outbox, clock, error });
+    agent.setLogin(login);
+    commands = commandsLib.create({ cfg, store, agent, outbox, dataDir, workspace, pauser, error });
     asks = await askserver.start(agent);
     agent.setAskServer(asks);
-    pairing.check({ dataDir, token: cfg.token, store, agent, group: outbox.files });
+    pairing.check({ dataDir, token: cfg.token, store, agent, group: outbox.files, error });
     // Last: it resumes agents, so nothing that can fail (a locked file) may come after it.
-    await recovery.recover({ store, agent, cfg, outbox, pauser, error: clientOpts.error });
-    return wire({ cfg, outbox, store, agent, commands, pauser, asks, onRemoved, clientOpts, unlock });
+    await recovery.recover({ store, agent, login, cfg, outbox, pauser });
+    return wire({ cfg, outbox, store, agent, commands, pauser, login, asks, onRemoved, clientOpts, unlock });
   } catch (e) {
     if (pauser) pauser.stop();
+    if (login) login.stop();
     if (agent) await agent.shutdown().catch(() => {});
     if (asks) await asks.close().catch(() => {});
     if (outbox) await closeFiles(outbox);
@@ -89,7 +96,7 @@ async function closeFiles(outbox) {
   outbox.files.close();
 }
 
-function wire({ cfg, outbox, store, agent, commands, pauser, asks, onRemoved, clientOpts, unlock }) {
+function wire({ cfg, outbox, store, agent, commands, pauser, login, asks, onRemoved, clientOpts, unlock }) {
   const client = hubclient.create(Object.assign({
     cfg,
     outbox,
@@ -109,6 +116,7 @@ function wire({ cfg, outbox, store, agent, commands, pauser, asks, onRemoved, cl
   async function stopAll() {
     try {
       pauser.stop();
+      login.stop();
       await Promise.all([client.stop(), agent.shutdown()]);
       await asks.close();
       await closeFiles(outbox);
@@ -136,9 +144,11 @@ function quitWithParent(quit) {
 async function main() {
   const device = require('./device'); // here, because device.js needs this file's exports
   const dir = home.folder();
+  const log = logLib.start(dir);
   await home.move(__dirname, dir);
   // A first config is seeded from the settings the single-process Taskpilot kept in .env.
   const cfg = await config.open(dir, { envFile: path.join(__dirname, '..', '.env') });
+  log.hide(() => [cfg.token, cfg.githubToken]);
   if (process.argv.includes('--pair')) {
     // Refuse before pairing when the app is running: a new token would cut off the one it uses.
     const unlock = await lock.take(path.join(dir, 'data'));

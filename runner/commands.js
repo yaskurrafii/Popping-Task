@@ -9,13 +9,9 @@ const { validKey, badKeyMessage } = require('./agent');
 
 const KEEP_HANDLED = 500;
 
-function create({ cfg, store, agent, outbox, dataDir, workspace, pauser = null }) {
+function create({ cfg, store, agent, outbox, dataDir, workspace, pauser = null, error }) {
   const file = path.join(dataDir, 'handled.json');
-  let handled = [];
-  try { handled = files.readJson(file); } catch (e) {
-    if (e.code) throw e; // locked or unreadable: commands would be handled twice
-  }
-  if (!Array.isArray(handled)) handled = [];
+  const handled = files.readOrBackup(file, Array.isArray, error) || []; // without it, at worst a command is handled twice
   const out = outbox.files.open(file); // after the task the command changed
 
   function remember(id) {
@@ -28,10 +24,11 @@ function create({ cfg, store, agent, outbox, dataDir, workspace, pauser = null }
   // single-process Taskpilot, or a lost local record) is adopted from the snapshot the hub sends
   // with every task command. Its paths, branch and PR numbers are checked like a run's: by prepare
   // before an agent starts or a PR is merged, by cleanup before a worktree is removed.
+  // A released task that came back is taken over again in the same way.
   function localTask(cmd) {
     const t = store.task(cmd.taskId);
-    if (t) return t;
     const p = cmd.payload && cmd.payload.task;
+    if (t && !(t.released && p)) return t;
     if (!cmd.taskId || store.isDeleted(cmd.taskId) || !p || typeof p !== 'object' || p.id !== cmd.taskId) {
       throw new Error('This device has no record of the task');
     }
@@ -45,7 +42,8 @@ function create({ cfg, store, agent, outbox, dataDir, workspace, pauser = null }
       const id = p.id || cmd.taskId;
       if (!id || store.isDeleted(id)) return;
       const existing = store.task(id);
-      if (existing && (agent.isRunning(id) || existing.status === 'review' || existing.status === 'done')) return;
+      const back = !!existing && !!existing.released;
+      if (existing && (agent.isRunning(id) || (!back && (existing.status === 'review' || existing.status === 'done')))) return;
       // The key names folders on disk; refuse anything but the hub's 'T-<number>'.
       if (!validKey(p.key)) {
         const error = badKeyMessage(p.key);
@@ -58,7 +56,7 @@ function create({ cfg, store, agent, outbox, dataDir, workspace, pauser = null }
         outbox.push({ type: 'task.update', taskId: id, patch: { status: 'queue' } });
         return;
       }
-      const t = store.upsert(Object.assign({}, p, { id }));
+      const t = back ? store.adopt({ ...p, id, status: 'queue' }) : store.upsert({ ...p, id });
       await agent.start(t);
     },
     answer(cmd) {
@@ -78,7 +76,18 @@ function create({ cfg, store, agent, outbox, dataDir, workspace, pauser = null }
       if (t.status === 'done') return;
       await agent.approve(t);
     },
-    retry: (cmd) => agent.retry(localTask(cmd)),
+    retry(cmd) {
+      const t = localTask(cmd);
+      if (agent.isRunning(t.id)) return;
+      // The hub only sends this for a stopped task. After a power cut this device can be behind.
+      if (t.status !== 'failed') store.setHubStatus(t, 'failed');
+      return agent.retry(t);
+    },
+    // The tasks belong to another device now. Their worktrees stay, for when they come back.
+    async release(cmd) {
+      const ids = (cmd.payload && cmd.payload.taskIds) || [];
+      await Promise.all(ids.map(store.task).filter(Boolean).map(agent.release));
+    },
     // Resume now: run the check (Claude limit or network), then resume at once if it passes.
     resume(cmd) {
       const t = localTask(cmd);

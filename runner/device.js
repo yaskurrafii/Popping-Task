@@ -100,12 +100,13 @@ async function start({ dir, cfg, webDir = WEB_DIR, port, signal, ...runnerOpts }
     retryMs = Math.min(retryMs * 2, RETRY_START_MAX_MS);
   }
 
-  // The hub no longer accepts `token`. The runner and the page both report this, so only the first
-  // report counts, and none does once the device has a new token. The rest of the config stays:
-  // deviceId brings the boards back when the device is paired again.
-  function unpair(token) {
+  // The hub no longer accepts `token`, or (`removed` false) the pairing could not be completed. The runner
+  // and the page both report a refusal, so only the first report counts, and none does once the device has
+  // a new token. The rest of the config stays: deviceId brings the boards back when it is paired again.
+  function unpair(token, removed = true) {
     if (!token || cfg.token !== token) return;
     cfg.token = '';
+    if (removed) cfg.removed = true; // the setup page says why it appeared, also after a restart
     saveConfig(); // if it never gets to the disk, the old token is refused again after a restart
     syncRunner().catch(startLater);
   }
@@ -123,12 +124,13 @@ async function start({ dir, cfg, webDir = WEB_DIR, port, signal, ...runnerOpts }
   async function onPair({ hubUrl, password, name }) {
     const { token, deviceId } = await pairLogin({ hubUrl, password, name, deviceId: cfg.deviceId, signal: quit.signal });
     Object.assign(cfg, { hubUrl, deviceName: name, token, deviceId });
+    delete cfg.removed;
     try {
       saveConfig();
       if (!(await group.saved(SAVE_WAIT_MS))) throw new Error('Could not save config.json: ' + group.problem.message);
       await startPaired();
     } catch (e) {
-      unpair(token);
+      unpair(token, false);
       throw e;
     }
     if (cfg.token !== token) throw new Error(REMOVED_MESSAGE);

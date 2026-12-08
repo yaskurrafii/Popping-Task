@@ -12,6 +12,7 @@ const { startHub, holdFile } = require('./helpers');
 const scheduler = require('../server/scheduler');
 const config = require('../runner/config');
 const folders = require('../runner/folders');
+const gitLib = require('../runner/git');
 const runnerLib = require('../runner/index');
 const lock = require('../runner/lock');
 const device = require('../runner/device');
@@ -233,6 +234,7 @@ test('removed on the hub: state becomes setup, the token is gone, deviceId is ke
   await removeOnHub(deviceId);
   await until(() => app.state() === 'setup'); // noticed by the runner alone
   await assertSetup(app);
+  await until(() => !saved().token);
   assert.deepStrictEqual([saved().token, saved().deviceId, saved().hubUrl, saved().deviceName], ['', deviceId, hub.url, 'Laptop']);
   assert.strictEqual((await call(app, '/api/state')).headers.get('x-taskpilot-setup'), '1');
   await until(() => !fs.existsSync(lockFile()));
@@ -257,6 +259,7 @@ test('the runner and the page notice the removal together: one change to setup, 
   await Promise.all([call(app, '/api/state'), call(app, '/api/state'), started[0].refused()]);
   await until(() => app.state() === 'setup' && !fs.existsSync(lockFile()));
   started[0].refused();
+  await until(() => !saved().token);
   assert.strictEqual(rename.mock.calls.filter((c) => c.arguments[1] === path.join(dir, 'config.json')).length, 1);
   assert.strictEqual(started[0].stops, 1);
 
@@ -315,7 +318,7 @@ test('removed while the runner is starting: it is stopped again and the page get
   assert.deepStrictEqual([res.status, res.json], [400, { error: REMOVED }]);
   await until(() => started[0].stops === 1 && !fs.existsSync(lockFile()));
   await assertSetup(app);
-  assert.strictEqual(saved().token, '');
+  await until(() => saved().token === '');
 });
 
 test('stopping while the runner is starting leaves no runner and keeps the pairing', async (t) => {
@@ -359,7 +362,7 @@ test('a runner that cannot start: the page gets the error, state stays setup wit
   assert.strictEqual(res.status, 400);
   assert.match(res.json.error, /^Another Taskpilot runner is already running on this device/);
   await assertSetup(app);
-  assert.strictEqual(saved().token, '');
+  await until(() => saved().token === '');
   await unlock();
   await pairOk(app);
   assert.strictEqual(app.state(), 'running');
@@ -1045,4 +1048,70 @@ test('a plain crash of claude fails the task after the wait, with its message; s
   await new Promise((r) => setTimeout(r, 1500));
   assert.strictEqual((await call(last, '/api/tasks/' + t.id, { method: 'DELETE', body: {} })).status, 200);
   await until(() => localTasks().length === 0, 5000);
+});
+
+test('git ended while a run is prepared, and then the app: the task is not failed; a plain git error fails it after the wait', async (t) => {
+  const { repo } = makeRepo();
+  fakeClaude([{ sleep: 60000 }]);
+  const ended = t.mock.method(gitLib, 'addWorktree', (root, wt) => gitLib.git(['not-a-command'], root));
+  let app = await start({ exitWait: 60000 });
+  await pairOk(app);
+  await until(online);
+  const task = await sendTask(app, repo);
+  await until(() => ended.mock.callCount() === 1);
+  await new Promise((r) => setTimeout(r, 500));
+  await app.stop();
+  assert.strictEqual(localTasks()[0].status, 'doing');
+  assert.strictEqual(task.status, 'doing');
+
+  app = await start({ exitWait: 300 });
+  await until(() => task.status === 'failed'); // it had no session to resume yet
+  assert.strictEqual((await call(app, '/api/tasks/' + task.id + '/retry', { method: 'POST', body: {} })).status, 200);
+  await until(() => task.status === 'failed' && /not-a-command/.test(task.error));
+});
+
+test('after a removal the setup page says why it appeared, also after a restart, until the device is paired again', async () => {
+  const problem = async (app) => (await call(app, '/local/status')).json.problem;
+  let app = await start();
+  assert.strictEqual(await problem(app), undefined);
+  await pairOk(app);
+  await until(online);
+  await removeOnHub(saved().deviceId);
+  await until(() => app.state() === 'setup');
+  const text = 'This device was removed from the hub. Connect it again to continue.';
+  assert.strictEqual(await problem(app), text);
+  await app.stop();
+  app = await start();
+  assert.strictEqual(await problem(app), text);
+  await pairOk(app);
+  assert.strictEqual(await problem(app), undefined);
+  await until(() => saved().removed === undefined);
+});
+
+test('a folder that is not allowed: the error names the setting and the settings file', async () => {
+  const app = await start();
+  await pairOk(app);
+  await until(online);
+  const res = await call(app, '/api/folders', { method: 'POST', body: { input: base } });
+  assert.strictEqual(res.status, 400);
+  assert.ok(res.json.error.includes('change allowedRoots in ' + path.join(dir, 'config.json')), res.json.error);
+});
+
+test('the console output of the app is also in device.log, without the token and the password', async () => {
+  const port = await freePort();
+  const root = install(port);
+  const log = () => fs.readFileSync(path.join(dir, 'device.log'), 'utf8');
+  const app = run(root);
+  const url = 'http://127.0.0.1:' + port;
+  await until(() => app.out.includes(url));
+  assert.ok(log().includes('Taskpilot is running at ' + url));
+  await pairOk({ url });
+  await until(online);
+  const { token, deviceId } = saved();
+  await removeOnHub(deviceId);
+  await until(() => log().includes(REMOVED));
+  // A second copy: its reason to stop is what a user looks for.
+  await run(root).exited;
+  assert.match(log(), /already running on this device/);
+  assert.ok(!log().includes(token) && !log().includes(PASSWORD));
 });

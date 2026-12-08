@@ -29,6 +29,7 @@ for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
     const a = group.open(path.join(dir, 'a'));
     const saved = [];
     a.write('1', () => saved.push(1));
+    await group.saved();
     assert.strictEqual(read('a'), '1');
     locked.set('a', code);
     a.write('2', () => saved.push(2));
@@ -49,6 +50,7 @@ test('a file waits for the ones opened before it, not for the ones after it', as
   const [a, b, c] = ['a', 'b', 'c'].map((f) => group.open(path.join(dir, f)));
   locked.set('b', 'EPERM');
   c.write('c1');
+  await group.saved();
   b.write('b1');
   a.write('a1');
   assert.strictEqual(await group.saved(150), false);
@@ -74,11 +76,12 @@ test('another error is logged once and tried again too', async () => {
   assert.strictEqual(read('a'), '1');
 });
 
-test('nothing is written after close', () => {
+test('nothing is written after close', async () => {
   const errors = [];
   const group = files.create({ error: (m) => errors.push(m) });
   const a = group.open(path.join(dir, 'a'));
   a.write('1');
+  await group.saved();
   group.close();
   a.write('2');
   assert.strictEqual(read('a'), '1');
@@ -91,4 +94,90 @@ test('readJson: undefined without a file, a byte order mark is fine, invalid JSO
   assert.deepStrictEqual(files.readJson(path.join(dir, 'a')), { a: 1 });
   fs.writeFileSync(path.join(dir, 'a'), '{');
   assert.throws(() => files.readJson(path.join(dir, 'a')), SyntaxError);
+});
+
+test('the new content is flushed before the rename, and the rename before it counts as saved', async (t) => {
+  const order = [];
+  const handle = await fs.promises.open(path.join(dir, 'x'), 'w');
+  const proto = Object.getPrototypeOf(handle);
+  await handle.close();
+  const sync = proto.sync;
+  t.mock.method(proto, 'sync', function () { order.push('flush'); return sync.call(this); });
+  const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (from, to) => { order.push('rename ' + path.basename(to)); return rename(from, to); });
+  const group = files.create();
+  group.open(path.join(dir, 'a'), { bak: true }).write('1', () => order.push('saved'));
+  await group.saved();
+  assert.deepStrictEqual(order, ['flush', 'flush', 'rename a', 'flush', 'saved']); // .bak, .tmp, the rename
+  assert.deepStrictEqual([read('a'), read('a.bak')], ['1', '1']);
+
+  const fsync = t.mock.method(fs, 'fsyncSync');
+  files.replace(path.join(dir, 'b'), '2');
+  assert.strictEqual(fsync.mock.callCount(), 1);
+});
+
+test('a burst is written in a few rounds without blocking; what one round holds is consistent', async (t) => {
+  const rename = t.mock.method(fs, 'renameSync');
+  const group = files.create();
+  const [a, b] = ['a', 'b'].map((f) => group.open(path.join(dir, f)));
+  let n = 0;
+  const savedA = [];
+  for (let i = 1; i <= 3000; i++) {
+    n = i;
+    a.write(() => String(n), () => savedA.push(Number(read('a'))));
+    b.write(String(i));
+    if (read('b') !== null && i % 100 === 0) assert.ok(Number(read('b')) <= Number(read('a')), 'b is never ahead of a');
+    if (i % 100 === 0) await new Promise((r) => setImmediate(r));
+  }
+  await group.saved();
+  assert.deepStrictEqual([read('a'), read('b')], ['3000', '3000']);
+  assert.strictEqual(savedA.at(-1), 3000);
+  assert.ok(rename.mock.callCount() < 600, rename.mock.callCount() + ' replacements');
+});
+
+test('saved() waits for what was written before it, not for what keeps coming', async () => {
+  const group = files.create();
+  const a = group.open(path.join(dir, 'a'));
+  let on = true;
+  let n = 0;
+  const more = () => { if (on) { a.write(String(++n)); setImmediate(more); } };
+  more();
+  const at = n;
+  assert.strictEqual(await group.saved(5000), true);
+  assert.ok(Number(read('a')) >= at);
+  on = false;
+  await group.saved();
+});
+
+test('close during a round: the file is not replaced any more', async () => {
+  const group = files.create();
+  const a = group.open(path.join(dir, 'a'));
+  a.write('1');
+  await group.saved();
+  a.write('2');
+  await new Promise((r) => setImmediate(r)); // the round has begun
+  group.close();
+  await new Promise((r) => setTimeout(r, 200));
+  assert.strictEqual(read('a'), '1');
+});
+
+test('readOrBackup: a damaged file is kept once as a copy, and the .bak file is used when it is good', () => {
+  const file = path.join(dir, 'a.json');
+  const errors = [];
+  const load = () => files.readOrBackup(file, Array.isArray, (m) => errors.push(m));
+  const copies = () => fs.readdirSync(dir).filter((f) => f.startsWith('a.json.corrupt-'));
+  assert.strictEqual(load(), undefined);
+  assert.deepStrictEqual(errors, []);
+  fs.writeFileSync(file + '.bak', '[1]');
+  for (const bad of ['', '\0\0\0\0', '[1', '{}']) {
+    fs.writeFileSync(file, bad);
+    assert.deepStrictEqual(load(), [1]);
+    assert.deepStrictEqual(load(), [1]);
+    assert.ok(copies().some((f) => fs.readFileSync(path.join(dir, f), 'utf8') === bad));
+    assert.match(errors.at(-1), /^\[runner\] a\.json is damaged \(kept as a\.json\.corrupt-\d+\)\. Using the copy in a\.json\.bak\.$/);
+  }
+  assert.ok(copies().length <= 4);
+  fs.writeFileSync(file + '.bak', 'x');
+  assert.strictEqual(load(), undefined);
+  assert.match(errors.at(-1), /no usable copy, starting empty/);
 });

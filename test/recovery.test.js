@@ -171,7 +171,6 @@ test('startup pushes device.status with claudeOk from claude auth status', async
   await startRunnerNow();
   await until(() => device.claudeOk === true);
   assert.strictEqual(device.maxConcurrent, 3);
-  assert.strictEqual(device.running, 0);
   assert.deepStrictEqual(invocations()[0], ['auth', 'status']);
 });
 
@@ -199,7 +198,7 @@ async function startWithAgentOverride(over) {
   try { await startRunnerNow(); } finally { agentLib.create = orig; }
 }
 
-test('a command during a slow finishing re-run starts nothing; device.running counts it; marker never reaches the hub', async () => {
+test('a command during a slow finishing re-run starts nothing; the runner reports it as unfinished; marker never reaches the hub', async () => {
   const wt = seedTask({ finishing: true, summary: 'Did it' });
   fs.writeFileSync(path.join(wt, 'left.txt'), 'uncommitted\n');
   // a slow pre-commit hook keeps finish busy
@@ -218,8 +217,8 @@ test('a command during a slow finishing re-run starts nothing; device.running co
   assert.strictEqual(t.status, 'doing');
   assert.ok(runner.agent.isRunning('t_1'));
   assert.deepStrictEqual(runner.agent.runningIds(), ['t_1']);
-  await until(() => device.running === 1 || pushed.some((e) => e.type === 'device.status' && e.running === 1));
-  assert.strictEqual(pushed.find((e) => e.type === 'device.status').running, 1);
+  await until(() => pushed.some((e) => e.type === 'device.status'));
+  assert.deepStrictEqual(pushed.find((e) => e.type === 'device.status').tasks, ['t_1']);
   // the marker is on disk (for recovery) while finish runs ...
   const onDisk = JSON.parse(fs.readFileSync(path.join(runnerDir(), 'data', 'tasks.json'), 'utf8')).tasks[0];
   assert.strictEqual(onDisk.finishing, true);

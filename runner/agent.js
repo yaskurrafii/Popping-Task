@@ -53,7 +53,10 @@ function firstPara(s) {
   return p.length > 500 ? p.slice(0, 497) + '…' : p;
 }
 
-const showWait = (ms) => (ms >= 60e3 ? ms / 60e3 + ' min' : ms / 1e3 + ' s');
+// What git said, or did not get to say because it was ended (see settle()).
+const gitError = (message) => Object.assign(new Error(message), { git: true });
+
+const showWait =(ms) => (ms >= 60e3 ? ms / 60e3 + ' min' : ms / 1e3 + ' s');
 
 // Environment for spawning `claude`. When Taskpilot itself was started from inside a Claude Code
 // session, that session's variables are dropped so the agent uses the normal `claude` login.
@@ -80,11 +83,13 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = [LEGACY_WORKTR
   let askServer = { port: 0, secret: '' };
   // Pauses tasks on a usage limit or network loss (recovery.createPauser); without one they fail.
   let pauser = null;
+  let login = null; // asked to check again when a run fails because of the login (recovery.createLogin)
   let closing = false; // shutdown() was called: nothing new starts
   github.configure(cfg);
 
   function setAskServer(a) { askServer = a; }
   function setPauser(p) { pauser = p; }
+  function setLogin(l) { login = l; }
   function allowedTools() {
     const t = cfg.allowedTools;
     if (Array.isArray(t) && t.length) return t;
@@ -111,10 +116,10 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = [LEGACY_WORKTR
       folderRules.assertAllowed(cfg, workspace, f.path);
       const info = await git.inspect(f.path);
       if (!info.exists) throw new Error('Folder "' + f.name + '" was not found at ' + f.path);
-      if (!info.isRepo) throw new Error('Folder "' + f.name + '" is not a git repo');
+      if (!info.isRepo) throw gitError('Folder "' + f.name + '" is not a git repo');
       // The worktree is a checkout of the whole repo, so the repo itself must be allowed too.
       folderRules.assertAllowed(cfg, workspace, info.root);
-      if (!info.hasCommits) throw new Error('The repo for "' + f.name + '" has no commits yet. Make a first commit, then retry.');
+      if (!info.hasCommits) throw gitError('The repo for "' + f.name + '" has no commits yet. Make a first commit, then retry.');
       if (!repos.has(info.root)) repos.set(info.root, { info, folders: [] });
       repos.get(info.root).folders.push(f);
     }
@@ -214,8 +219,8 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = [LEGACY_WORKTR
       top = await git.git(['rev-parse', '--show-toplevel'], wt.path);
       head = await git.git(['rev-parse', '--abbrev-ref', 'HEAD'], wt.path);
     } catch (e) { /* reported below */ }
-    if (!top || !samePath(real(top), real(wt.path))) throw new Error('The working copy at ' + wt.path + ' is not a git worktree. Delete the task and create it again.');
-    if (head !== branch) throw new Error('The working copy of ' + wt.label + ' is on branch "' + head + '", not "' + branch + '". Nothing was committed.');
+    if (!top || !samePath(real(top), real(wt.path))) throw gitError('The working copy at ' + wt.path + ' is not a git worktree. Delete the task and create it again.');
+    if (head !== branch) throw gitError('The working copy of ' + wt.label + ' is on branch "' + head + '", not "' + branch + '". Nothing was committed.');
   }
 
   function folderDirs(t) {
@@ -286,6 +291,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = [LEGACY_WORKTR
     run.exited = new Promise((resolve) => { run.markExited = resolve; });
     runs.set(t.id, run);
 
+    delete t.released;
     t.status = 'doing';
     t.hold = false;
     t.error = null;
@@ -306,9 +312,12 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = [LEGACY_WORKTR
       await prepare(t);
       mcpConfig = await writeMcpConfig(t);
     } catch (e) {
-      runs.delete(t.id);
-      run.markExited();
-      return fail(t, e.message);
+      if (e.git) await settle(run);
+      if (!run.stopReason) {
+        runs.delete(t.id);
+        run.markExited();
+        return fail(t, e.message);
+      }
     }
     if (run.stopReason) { // stopped (deleted, requeued…) while the worktree was being prepared
       runs.delete(t.id);
@@ -397,6 +406,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = [LEGACY_WORKTR
       case 'requeue':
         return toQueue(t);
       case 'delete':
+      case 'release':
       case 'shutdown':
         return;
     }
@@ -415,6 +425,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = [LEGACY_WORKTR
     const c = limits.classify({ result: r, stderr: run.stderr, code }, clock.now());
     if (pauser && c.kind === 'limit') return pauser.limit(t, c.until);
     if (pauser && c.kind === 'network') return pauser.network(t);
+    if (login && c.kind === 'auth') login.recheck();
     const why = (r && (r.result || r.subtype)) || lastLine(run.stderr) || 'claude exited with code ' + code;
     fail(t, why);
   }
@@ -782,6 +793,18 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = [LEGACY_WORKTR
     store.remove(t);
   }
 
+  // Let go of a task: no commit, no push, the worktree stays. Forgotten first, so that a crash while the
+  // agent is being stopped does not resume it.
+  async function release(t) {
+    cancelQuestion(t);
+    store.release(t);
+    const run = runs.get(t.id);
+    if (!run) return;
+    stop(t, 'release');
+    if (run.abort) run.abort.abort();
+    await run.exited;
+  }
+
   // ---------- questions (from the MCP ask_user tool, via askserver) ----------
 
   function ask(taskId, q) {
@@ -849,8 +872,8 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = [LEGACY_WORKTR
   }
 
   return {
-    setAskServer, setPauser, runningIds, isRunning, whenExited,
-    start, retry, nudge, requeue, requestChanges, approve, remove,
+    setAskServer, setPauser, setLogin, runningIds, isRunning, whenExited,
+    start, retry, nudge, requeue, requestChanges, approve, remove, release,
     ask, waitAnswer, answer, finish, fail, shutdown
   };
 }

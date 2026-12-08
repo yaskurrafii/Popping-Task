@@ -32,7 +32,8 @@ function allowed(cfg, workspace, p) {
 }
 
 function outsideError(cfg) {
-  return new Error('That folder is outside the folders this device allows (' + (cfg.allowedRoots || []).join(', ') + ')');
+  return new Error('That folder is outside the folders this device allows (' + (cfg.allowedRoots || []).join(', ') + ')' +
+    '. To allow more, change allowedRoots in ' + (cfg.file || 'config.json') + ' on the device and restart Taskpilot there');
 }
 
 function assertAllowed(cfg, workspace, p) {

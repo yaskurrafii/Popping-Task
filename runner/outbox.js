@@ -2,7 +2,8 @@
 // Events waiting to be delivered to the hub, kept on disk so a restart or a hub outage loses nothing.
 // Each event gets an increasing seq (the hub ignores seqs it has already applied).
 // The epoch names one numbering: a new outbox file (lost or corrupted) starts at seq 1 again with a
-// new epoch, and the hub, seeing the new epoch, forgets the last seq it applied.
+// new epoch, and the hub, seeing the new epoch, forgets the last seq it applied. There is no .bak file:
+// `fresh` then makes the local store report its tasks again.
 const crypto = require('crypto');
 const files = require('./files');
 
@@ -10,39 +11,36 @@ const newEpoch = () => crypto.randomBytes(8).toString('hex');
 
 // outbox.files is the group of files written after the outbox (see files.js).
 function create(file, { error = console.error } = {}) {
-  let state = { epoch: '', nextSeq: 1, events: [] };
-  let savedSeq = 1; // events below this seq are on disk
+  const saved = files.readOrBackup(file, (v) => !!v && Array.isArray(v.events), error) || {};
+  const state = { epoch: typeof saved.epoch === 'string' ? saved.epoch : '', nextSeq: 1, events: saved.events || [] };
+  const maxSeq = state.events.reduce((m, e) => Math.max(m, e.seq), 0);
+  state.nextSeq = Math.max(Number(saved.nextSeq) || 1, maxSeq + 1);
+  const fresh = !state.epoch;
+  let savedSeq = fresh ? 0 : state.nextSeq; // events below this seq are on disk, with their epoch
   const listeners = [];
   const group = files.create({ error });
   const out = group.open(file);
-  try {
-    const saved = files.readJson(file) || {};
-    if (Array.isArray(saved.events)) state.events = saved.events;
-    const maxSeq = state.events.reduce((m, e) => Math.max(m, e.seq), 0);
-    state.nextSeq = Math.max(Number(saved.nextSeq) || 1, maxSeq + 1);
-    if (typeof saved.epoch === 'string' && saved.epoch) state.epoch = saved.epoch;
-    savedSeq = state.nextSeq;
-  } catch (e) {
-    if (e.code) throw e; // locked or unreadable: its events must not be dropped
-    error('[runner] could not read outbox, starting empty: ' + e.message);
-    state = { epoch: '', nextSeq: 1, events: [] };
-  }
 
+  // The text is made when it is written: in a burst that is not once per event.
   function persist() {
-    const next = state.nextSeq;
-    out.write(JSON.stringify(state), () => {
+    let next;
+    out.write(() => {
+      next = state.nextSeq;
+      return JSON.stringify(state);
+    }, () => {
       if (next === savedSeq) return;
       savedSeq = next;
       for (const fn of listeners) fn();
     });
   }
 
-  if (!state.epoch) {
+  if (fresh) {
     state.epoch = newEpoch();
     persist();
   }
 
   return {
+    fresh,
     get epoch() { return state.epoch; },
     push(ev) {
       const seq = state.nextSeq++;

@@ -11,6 +11,7 @@ const { claudeEnv } = require('./agent');
 const RESUME_MESSAGE = 'You were interrupted (the device restarted). Check the state of your worktree, then continue the task.';
 const NOT_LOGGED_IN = 'Claude Code is not logged in on this device. Run: claude auth login';
 const AUTH_TIMEOUT_MS = 15000;
+const LOGIN_RETRY_MS = 10 * 60e3;
 const LIMIT_RESUME = "Claude's usage limit was reached and has reset. Check your worktree, then continue.";
 const NET_RESUME = 'The network connection dropped. Check your worktree, then continue.';
 const CHECK_TIMEOUT_MS = 2 * 60e3;
@@ -31,6 +32,51 @@ function claudeLoggedIn(cfg) {
         resolve(null);
       });
   });
+}
+
+// Keeps the hub's idea of the login on this device right: it is checked at the start, when a run fails
+// because of it, and every 10 minutes while there is none (the user may log in at any time).
+function createLogin({ cfg = {}, outbox = null, clock = limits.realClock, error = console.error }) {
+  let value = null; // true, false, or null when it is not known
+  let told; // what the hub was told last
+  let checking = null;
+  let timer = null;
+  let stopped = false;
+
+  function check() {
+    if (!checking) checking = run().finally(() => { checking = null; });
+    return checking;
+  }
+
+  async function run() {
+    const now = cfg.claude ? await claudeLoggedIn(cfg).catch(() => null) : null;
+    if (stopped) return;
+    if (now === false && value !== false) error(NOT_LOGGED_IN);
+    if (now !== null) value = now;
+    if (timer) clock.clearTimeout(timer);
+    timer = value === false ? clock.setTimeout(recheck, LOGIN_RETRY_MS) : null;
+  }
+
+  // The first check. The caller tells the hub.
+  async function first() {
+    await check();
+    told = value;
+    return value;
+  }
+
+  async function recheck() {
+    await check();
+    if (stopped || told === undefined || told === value) return;
+    told = value;
+    if (outbox) outbox.push({ type: 'device.status', claudeOk: value });
+  }
+
+  function stop() {
+    stopped = true;
+    if (timer) clock.clearTimeout(timer);
+  }
+
+  return { first, recheck, stop };
 }
 
 // The cheap check: one tiny haiku request. {ok:true}, or {ok:false, kind, until} from limits.classify.
@@ -87,7 +133,7 @@ function createPauser({ store, agent, cfg = {}, outbox = null, clock = limits.re
     note: limit.note
   } : null);
   const pushStatus = () => {
-    if (outbox) outbox.push({ type: 'device.status', limit: hubLimit(), running: agent.runningIds().length });
+    if (outbox) outbox.push({ type: 'device.status', limit: hubLimit() });
   };
 
   // Check again at until + 60 s, or in 15 min without a reset time. Every limited task shows the same note.
@@ -321,7 +367,7 @@ function problem(t) {
   return '';
 }
 
-async function recover({ store, agent, cfg = {}, outbox = null, pauser = null, error = console.error }) {
+async function recover({ store, agent, login, cfg = {}, outbox = null, pauser = null }) {
   if (pauser) pauser.restore(); // paused tasks are left to their timers
   for (const t of store.db.tasks.slice()) {
     if (t.status !== 'doing') continue;
@@ -347,14 +393,12 @@ async function recover({ store, agent, cfg = {}, outbox = null, pauser = null, e
   }
   store.save();
 
-  const loggedIn = cfg.claude ? await claudeLoggedIn(cfg).catch(() => null) : null;
-  if (loggedIn === false) error(NOT_LOGGED_IN);
+  const claudeOk = await login.first();
   if (outbox) {
-    outbox.push({
-      type: 'device.status', claudeOk: loggedIn, maxConcurrent: cfg.maxConcurrent, running: agent.runningIds().length,
-      limit: pauser ? pauser.currentLimit() : null
-    });
+    // The unfinished tasks as they are now: the events before this one have told the hub the rest.
+    const tasks = store.db.tasks.filter((t) => t.status === 'doing' || t.status === 'paused' || t.finishing).map((t) => t.id);
+    outbox.push({ type: 'device.status', claudeOk, maxConcurrent: cfg.maxConcurrent, limit: pauser ? pauser.currentLimit() : null, tasks });
   }
 }
 
-module.exports = { recover, createPauser, claudeLoggedIn, RESUME_MESSAGE, NOT_LOGGED_IN, LIMIT_RESUME, NET_RESUME };
+module.exports = { recover, createPauser, createLogin, claudeLoggedIn, RESUME_MESSAGE, NOT_LOGGED_IN, LIMIT_RESUME, NET_RESUME };

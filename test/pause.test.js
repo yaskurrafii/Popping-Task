@@ -495,3 +495,31 @@ test('a limit check that breaks is tried again', async (t) => {
   clock.advance(16 * MIN);
   await until(() => local.status === 'review');
 });
+
+test('a run that fails because of the login is checked at once, then every 10 minutes until Claude Code is logged in', async () => {
+  await until(() => device.claudeOk === true);
+  const checks = () => lines(argvLog).filter((a) => a[0] === 'auth').length;
+  process.env.FAKE_CLAUDE_AUTH = '{"loggedIn": false}';
+  try {
+    writeScript([{ line: { type: 'result', subtype: 'success', is_error: true, result: 'Invalid API key · Please run /login', session_id: 's-1' } }, { exit: 1 }]);
+    const t = hub.store.task(await newTask('Job'));
+    await until(() => device.claudeOk === false);
+    assert.strictEqual(t.status, 'failed');
+    assert.strictEqual(checks(), 2);
+
+    await clock.advance(9 * 60e3);
+    assert.strictEqual(checks(), 2);
+    await clock.advance(60e3);
+    await until(() => checks() === 3);
+    await new Promise((r) => setTimeout(r, 300)); // the answer is still "no"
+    assert.strictEqual(device.claudeOk, false);
+
+    process.env.FAKE_CLAUDE_AUTH = '{"loggedIn": true}';
+    await clock.advance(10 * 60e3);
+    await until(() => device.claudeOk === true);
+    await clock.advance(60 * 60e3);
+    assert.strictEqual(checks(), 4, 'no more checks once it is logged in');
+  } finally {
+    delete process.env.FAKE_CLAUDE_AUTH;
+  }
+});

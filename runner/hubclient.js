@@ -97,11 +97,13 @@ function create({ cfg, outbox, onCommand, onRemoved, onRefused = () => {}, whenS
 
   // Handle a command without holding up the poll loop: a slow one (a clone, a merge) must not delay
   // commands for other tasks or stop the long-poll that keeps the device online. Commands for the
-  // same task still run in order. Each is acked once its handler has settled.
+  // same task still run in order (`release` is for several tasks). Each is acked once its handler has
+  // settled.
   function dispatch(cmd) {
     inflight.add(cmd.id);
-    const key = cmd.taskId ? 'task:' + cmd.taskId : 'cmd:' + cmd.id;
-    const run = (chains.get(key) || Promise.resolve()).then(async () => {
+    const ids = cmd.taskId ? [cmd.taskId] : (cmd.payload && cmd.payload.taskIds) || [];
+    const keys = ids.length ? ids.map((id) => 'task:' + id) : ['cmd:' + cmd.id];
+    const run = Promise.all(keys.map((key) => chains.get(key))).then(async () => {
       if (!running) { inflight.delete(cmd.id); return; } // not acked: the hub sends it again next time
       try {
         await onCommand(cmd);
@@ -115,8 +117,8 @@ function create({ cfg, outbox, onCommand, onRemoved, onRefused = () => {}, whenS
         if (wakers.send) wakers.send();
       });
     });
-    chains.set(key, run);
-    run.then(() => { if (chains.get(key) === run) chains.delete(key); });
+    for (const key of keys) chains.set(key, run);
+    run.then(() => { for (const key of keys) if (chains.get(key) === run) chains.delete(key); });
   }
 
   async function pollStep() {

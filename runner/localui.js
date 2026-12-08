@@ -8,24 +8,16 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { pipeline } = require('stream');
-const { resolveStatic } = require('../shared/static');
+const { resolveStatic, contentType } = require('../shared/static');
 const { DEVICE_REFUSED } = require('../shared/protocol');
 
 const SETUP_PAGE = path.join(__dirname, 'ui', 'setup.html');
 const DEFAULT_HUB = 'http://localhost:4321';
 const MAX_BODY = 1e6;
+const REMOVED = 'This device was removed from the hub. Connect it again to continue.';
 // The paths the hub's API uses. No dots and no percent-encoding, so the hub cannot read one as
 // something outside /api/.
 const API_PATH = /^\/api(\/[\w-]+)+$/;
-const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.webmanifest': 'application/manifest+json',
-  '.ico': 'image/x-icon'
-};
 
 // Headers that belong to one connection, not to the forwarded message.
 const HOP_HEADERS = ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade'];
@@ -84,7 +76,7 @@ function without(headers, names) {
 async function sendFile(res, file) {
   let data;
   try { data = await fs.promises.readFile(file); } catch (e) { throw new HttpError(404, 'Not found'); }
-  res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
+  res.writeHead(200, { 'Content-Type': contentType(file), 'Cache-Control': 'no-cache' });
   res.end(data);
 }
 
@@ -207,7 +199,8 @@ async function create({ port, webDir, getConfig, onPair, onRejected }) {
     const cfg = getConfig();
     if (p === '/local/status') {
       const status = { paired: !!cfg.token, hubUrl: cfg.hubUrl || DEFAULT_HUB, deviceName: cfg.deviceName || os.hostname() };
-      return sendJson(res, 200, cfg.problem ? { ...status, problem: cfg.problem } : status);
+      const problem = cfg.problem || (cfg.removed && !cfg.token ? REMOVED : '');
+      return sendJson(res, 200, problem ? { ...status, problem } : status);
     }
     if (p === '/setup') return cfg.token ? redirect(res, '/') : sendFile(res, SETUP_PAGE);
     if (p === '/' && !cfg.token) return redirect(res, '/setup');
@@ -220,6 +213,7 @@ async function create({ port, webDir, getConfig, onPair, onRejected }) {
     try {
       // This page needs no login, so no other site may show it in a frame and steer the user's clicks.
       res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader('X-Taskpilot-Local', '1'); // tells the UI that this is not the hub's own page
       await handle(req, res);
     } catch (e) {
       if (!e.status) console.error('[local page]', e);

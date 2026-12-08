@@ -136,8 +136,9 @@ function remove(id) {
   store.save();
 }
 
-// Give the folders and tasks of a removed or offline device to another device. Tasks that were
-// running there stop (Retry starts them on the new device).
+// Give the boards, folders and tasks of a removed or offline device to another device. Tasks that were
+// running there stop (Retry starts them on the new device). An offline device may still be working on
+// them: the first command it gets when it is back tells it to let go. A removed one is refused anyway.
 function moveTo(fromId, toId) {
   const from = get(fromId);
   if (!from) throw httpError(404, 'Device not found');
@@ -145,20 +146,26 @@ function moveTo(fromId, toId) {
   if (!to || to.removed) throw httpError(400, 'Pick a device to move to');
   if (to.id === from.id) throw httpError(400, 'Pick another device');
   if (!from.removed && isOnline(from)) throw httpError(409, from.name + ' is online. Remove it or wait until it is offline');
-  let boards = 0, folders = 0, tasks = 0;
+  let boards = 0, folders = 0;
+  const taskIds = [];
   for (const b of store.db.boards) if (b.deviceId === from.id) { b.deviceId = to.id; boards++; }
   for (const f of store.db.folders) if (f.deviceId === from.id) { f.deviceId = to.id; folders++; }
   for (const t of store.db.tasks) {
     if (t.deviceId !== from.id) continue;
     t.deviceId = to.id;
-    tasks++;
+    taskIds.push(t.id);
     delete t.dispatchedAt;
     if (t.status === 'doing' || t.status === 'paused') {
       Object.assign(t, { status: 'failed', error: 'Moved from ' + from.name + '. Click Retry to run it on ' + to.name, pause: null, question: null });
     }
   }
+  if (taskIds.length && !from.removed) {
+    const keep = queue(from.id).filter((c) => !taskIds.includes(c.taskId));
+    store.db.commands[from.id] = keep;
+    enqueue(from.id, { type: 'release', payload: { taskIds } });
+  }
   store.save();
-  return { boards, folders, tasks };
+  return { boards, folders, tasks: taskIds.length };
 }
 
 function get(id) {

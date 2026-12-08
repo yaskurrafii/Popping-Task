@@ -1,5 +1,6 @@
 'use strict';
-// Why a `claude -p` run ended: the usage limit (and when it resets), network trouble, or an error.
+// Why a `claude -p` run ended: the usage limit (and when it resets), network trouble, the login, or
+// another error.
 // The patterns live only here, tested against samples in test/fixtures/claude-outputs/.
 
 // Only Claude's own usage/rate-limit wording: "Context limit reached" or a stray 429 in tool output
@@ -19,6 +20,8 @@ const NETWORK_RE = new RegExp([
   'Could not resolve host', 'Failed to connect to', 'Connection timed out', 'Connection reset', 'Connection refused',
   'Operation timed out', 'remote end hung up unexpectedly'
 ].join('|'), 'i');
+// The login is missing, expired or revoked.
+const AUTH_RE = /authentication_error|invalid api key|please run \/login|not logged in|oauth token (?:has )?(?:been )?(?:expired|revoked)|API Error: 401\b/i;
 
 // Network back-off (30 s → 1 min → 2 min → 5 min, then every 5 min) and the give-up rule.
 const NET_BACKOFF_MS = [30e3, 60e3, 120e3, 300e3];
@@ -135,6 +138,7 @@ function classify({ result, stderr, code } = {}, now) {
   const text = resultText(result) + '\n' + String(stderr || '');
   if (LIMIT_RE.test(text)) return { kind: 'limit', until: parseReset(text, now) };
   if (NETWORK_RE.test(text)) return { kind: 'network' };
+  if (AUTH_RE.test(text)) return { kind: 'auth' };
   return { kind: 'error' };
 }
 

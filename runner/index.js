@@ -1,7 +1,9 @@
 'use strict';
 // Taskpilot runner: connects out to the hub, receives commands, runs agents and reports events.
 // Started directly it runs the device app (device.js): the runner plus the local page.
-// Usage: node runner/index.js [--pair]   (--pair: pair in the terminal with a code from the hub)
+// Usage: node runner/index.js [--pair | --background]
+//   --pair        pair in the terminal with a code from the hub
+//   --background  started hidden by the log-on task: stop when the parent process ends
 const os = require('os');
 const path = require('path');
 const readline = require('readline');
@@ -120,6 +122,16 @@ function wire({ cfg, outbox, store, agent, commands, pauser, asks, onRemoved, cl
   };
 }
 
+// Task Scheduler ends only the process it started, the hidden console host (conhost --headless), and
+// Windows then leaves this one running without a console.
+function quitWithParent(quit) {
+  const parent = process.ppid;
+  for (const s of [process.stdout, process.stderr]) s.on('error', () => {}); // the console is gone
+  setInterval(() => {
+    try { process.kill(parent, 0); } catch (e) { if (e.code === 'ESRCH') quit.abort(); }
+  }, 1000).unref();
+}
+
 async function main() {
   const device = require('./device'); // here, because device.js needs this file's exports
   // A first config is seeded from the settings the single-process Taskpilot kept in .env.
@@ -139,6 +151,7 @@ async function main() {
     console.log('\nStopping...');
     quit.abort();
   });
+  if (process.argv.includes('--background')) quitWithParent(quit);
   const app = await device.start({ dir: DIR, cfg, signal: quit.signal });
   const exit = async () => {
     await app.stop();

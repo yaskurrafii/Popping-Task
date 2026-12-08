@@ -2,117 +2,120 @@
 
 A task board for AI coding agents. You write a task, Claude Code (`claude -p`) does it in your git repos, and you follow every step live on the board.
 
-- **Boards** group folders. A **folder** is a local git repo (or a GitHub URL that Taskpilot clones). The same folder can be on several boards.
+- A **board** belongs to one PC or laptop and groups folders on it. A **folder** is a local git repo (or a GitHub URL that Taskpilot clones). The same folder can be on several boards of that device.
 - Each task runs in its own **git worktree** on a new branch (`taskpilot/t-12-...`), so your own checkout is never touched.
 - When the agent finishes, Taskpilot **commits and pushes the branch to each folder's own repo**, and opens a pull request if you set a GitHub token.
 - The task popup shows what the agent is doing right now, its plan, the files it changed, and the full activity log.
 - If the agent goes quiet for 3 minutes, the task is flagged **may be stuck**, with **Nudge** and **Move back to queue**.
 - If the agent needs a decision, it asks you through an `ask_user` tool. The task turns **purple**, and the agent waits until you answer in the popup.
 
-## Hub and runners
+## The hub and your devices
 
-Taskpilot has two parts:
+- **The hub** (`server/` + `web/`) holds the boards, tasks and activity log. It never touches your repos. Run one hub, usually on your PC.
+- **A device** is a PC or laptop with your repos on it. Taskpilot runs there in the background, connects to the hub, and runs the tasks of that device's boards with that device's Claude Code and git logins.
+- **Your phone** (or any browser that opens the hub address) is a remote control. It runs nothing itself.
 
-- **The hub** (`server/` + `web/`) holds the boards, tasks and activity log and serves the web UI. It never touches your repos. Run one hub, usually on your PC.
-- **Runners** (`runner/`) run on each machine that has repos. A runner connects out to the hub, receives tasks, runs `claude -p` in git worktrees, pushes branches and opens pull requests. Every folder you connect belongs to one device, and a task runs on the device that owns its folders.
-
-You can run the hub and a runner on the same PC, and add a runner on a laptop later.
+The PC with the hub is usually also your first device.
 
 ## Requirements
 
-- Node.js 20.3 or newer
-- Git
-- [Claude Code](https://docs.claude.com/en/docs/claude-code) installed **and logged in** on every machine that runs a runner. Run `claude` once in a terminal and log in. Check with `claude auth status`.
+- Node.js 20.3 or newer (a hub in Docker does not need it, a device does)
+- On every device: Git, and [Claude Code](https://docs.claude.com/en/docs/claude-code) installed **and logged in**. Run `claude` once in a terminal and log in. Check with `claude auth status`.
 
-## Run it
+There are no npm dependencies.
+
+## 1. Start the hub
 
 ```bash
 git clone https://github.com/yaskurrafii/Popping-Task.git
 cd Popping-Task
-npm run hub        # terminal 1: the hub, http://localhost:4321
-npm run runner     # terminal 2: a runner on this machine
 ```
 
-On Windows you can also double-click `start-hub.cmd` and `start-runner.cmd`. Use them (or `npm.cmd run hub`, or `node server/index.js`) if PowerShell says "running scripts is disabled on this system" when you type `npm`.
+Copy `.env.example` to `.env` and set `HUB_PASSWORD`. You need it to add devices and to use your phone. Then start the hub in one of two ways:
 
-There are no npm dependencies. Hub settings go in `.env` (copy `.env.example`): `PORT` (default 4321), `HOST` (default `127.0.0.1`), `HUB_PASSWORD` (required if `HOST` is anything else, and recommended for phone access) and `STUCK_AFTER_SEC` (seconds without activity before a task is flagged as stuck, default 180).
+- **With Docker:** double-click `start-docker.cmd` (see [Run the hub with Docker](#run-the-hub-with-docker)).
+- **Without Docker:** double-click `start-hub.cmd`, or run `npm run hub`.
+
+The hub is at http://localhost:4321. Other settings in `.env`: `PORT` (default 4321), `HOST` (default `127.0.0.1`) and `STUCK_AFTER_SEC` (seconds without activity before a task is flagged as stuck, default 180).
+
+## 2. Add your PC or laptop
+
+Do this once on each Windows PC or laptop. Each one needs its own clone of this project. Do not share one project folder between two devices through OneDrive or a similar service: it holds the identity of the device.
+
+1. Double-click `install-device.cmd`. It tells you if Node.js, Git or Claude Code is missing. It does not need administrator rights.
+2. A page opens. Enter the hub address, the hub password and a name for this device:
+   - on the PC that runs the hub: `http://localhost:4321`
+   - on any other device: the `https://<pc>.<tailnet>.ts.net` address from [Use it from your phone](#use-it-from-your-phone). That device needs Tailscale too, signed in to the same account.
+
+From then on Taskpilot starts by itself, without a window, when you log in to Windows. Open it from the Start Menu: **Taskpilot**.
+
+After you update the project folder, double-click `install-device.cmd` again. It replaces the running copy, keeps your settings, and tasks that were running continue.
+
+**Coming from an older version?** Add the PC that already has your folders first: the first device takes over boards, folders and tasks that have no device yet. If a board had folders of several devices, it keeps only those of the device that now owns it.
+
+On macOS or Linux, run `npm run runner` and open http://127.0.0.1:4320. There is no installer for them.
+
+## 3. Create a board and send tasks
+
+| | Taskpilot on the PC or laptop that owns the board | Phone, or another device |
+|---|---|---|
+| Create a board | Yes | No (another device creates its own boards) |
+| Rename or delete the board, connect folders | Yes | No |
+| Create tasks, answer questions, approve, ask for changes, retry, delete | Yes | Yes |
+
+"Taskpilot on the PC or laptop" means the page you open from the Start Menu. The hub address (http://localhost:4321) works like the phone, also on the same PC.
+
+A board whose device is off or not connected is **greyed out**: you cannot open it or send it tasks until the device is back. The boards of a removed device can be deleted from anywhere.
+
+## Use it from your phone
+
+The hub listens on `127.0.0.1` only. [Tailscale](https://tailscale.com) gives your phone and your other devices a private HTTPS address to it without opening your PC to the internet.
+
+1. Install Tailscale on the PC with the hub and on the phone or laptop, and sign in to the same account.
+2. Set `HUB_PASSWORD` in `.env` and restart the hub, if you have not done so. Without a password the hub refuses requests that come through Tailscale.
+3. On the PC run `tailscale serve --bg 4321`.
+4. On the phone open `https://<pc>.<tailnet>.ts.net` and log in.
+5. Use the browser's **Add to Home Screen** to install it as an app.
+
+Publish only the hub's port, 4321. **Never publish port 4320**: that is the device's own page, and it has no login.
 
 ## Run the hub with Docker
 
-The hub can also run in Docker as two containers: `api` (the hub, Node) and `web` (nginx serving the UI and forwarding `/api` and `/runner` to `api`). Runners stay outside Docker, because they work in your repos with your `claude` and git logins.
+The hub can also run in Docker as two containers: `api` (the hub, Node) and `web` (nginx serving the UI and forwarding `/api` and `/runner` to `api`). Devices stay outside Docker, because they work in your repos with your `claude` and git logins.
 
 1. Install [Docker Desktop](https://www.docker.com/products/docker-desktop/) and turn on **Start Docker Desktop when you sign in**.
 2. Create `.env` in the project folder (copy `.env.example`) and set `HUB_PASSWORD`. It is required here: inside Docker the hub listens on all interfaces.
-3. Start it:
+3. Double-click `start-docker.cmd`, or run:
 
 ```powershell
 docker compose up -d --build
 ```
 
-Open http://localhost:4321 and log in. The port is bound to `127.0.0.1` only; phones and other devices reach it through `tailscale serve --bg 4321` as below. Runners on this PC use `http://localhost:4321` as their hub URL.
+Open http://localhost:4321 and log in. The port is bound to `127.0.0.1` only; phones and other devices reach it through `tailscale serve --bg 4321` as above.
 
 - `docker compose logs -f api` follows the hub log. `docker compose down` stops it; boards and tasks stay in the `taskpilot-data` volume. After `git pull`, run `docker compose up -d --build` again.
-- Both containers restart by themselves (`restart: unless-stopped`), so after a power cut they come back when Docker Desktop starts, which is when you log in to Windows. With Docker you don't need `install-autostart.ps1 -Role hub`; keep `-Role runner`.
+- Both containers restart by themselves (`restart: unless-stopped`), so after a power cut they come back when Docker Desktop starts, which is when you log in to Windows. With Docker you do not need `install-autostart.ps1 -Role hub`.
 - Data from an earlier native hub (`data/db.json`) is not copied in automatically. To move it: `docker compose cp data/db.json api:/app/data/db.json`, then `docker compose restart api`.
-
-## Pair a device
-
-**Pair the PC's runner first.** The first device to pair takes over your existing folders and tasks (see below).
-
-1. Open the hub in your browser, go to **Devices** and click **Add device**. You get a one-time pairing code that expires in 10 minutes.
-2. On the machine you want to add, start the runner (`start-runner.cmd` or `npm run runner`). The first time, it asks for the hub URL (for example `http://localhost:4321`, or the phone address below), the pairing code and a device name.
-3. The runner saves a token in `runner/config.json` (git-ignored) and connects. The device shows as online. Run `node runner/index.js --pair` to pair again: the device keeps its id, so its folders and tasks stay with it (this also brings back a device that was removed by mistake).
-
-If you already used Taskpilot before the hub/runner split, the first device you pair takes over your existing folders and tasks, so pair the PC first. Its runner keeps using the old worktrees: tasks in review can still be approved, given changes or deleted. The old runner settings in `.env` (`GITHUB_TOKEN`, `MAX_CONCURRENT`, `CLAUDE_BIN`, `CLAUDE_ALLOWED_TOOLS`) are copied into `runner/config.json` when it is first created.
-
-If a device's folders ended up on the wrong device (for example you reinstalled a runner and paired it as a new device), an offline device's row in **Devices** has a **Move to…** menu that hands all its folders and tasks to another device. For a removed device, call the API: `POST /api/devices/<old device id>/move-to` with the JSON body `{"targetDeviceId": "<new device id>"}` (ids are in `GET /api/devices`; send `Content-Type: application/json`). Tasks that were running on the old device stop; **Retry** runs them on the new one.
-
-Only one runner can run per install folder: a second one exits with "Another Taskpilot runner is already running on this device".
-
-### Runner settings
-
-`runner/config.json` is created by pairing. These keys can be edited by hand (restart the runner afterwards):
-
-| Key | What it does |
-|---|---|
-| `hubUrl`, `deviceName`, `token`, `deviceId` | Set by pairing. Keep `token` private. |
-| `maxConcurrent` | How many agents run at once on this device (default 2). |
-| `allowedRoots` | Folders the hub may connect or clone into on this device (default: your user home folder). |
-| `githubToken` | Optional. Opens and merges pull requests. Fine-grained token with **Pull requests** and **Contents** read/write on your repos. Without it, branches are still pushed and you get a "Create pull request" link. |
-| `claude` | `{ "bin": "claude", "prefixArgs": [] }`. Set `bin` to the full path if `claude` is not on your PATH. |
-| `allowedTools` | Tools the agent may use without asking. `null` means the default: file tools, Bash, TodoWrite and `ask_user`. git commit/push are always blocked. |
-
-## Use it from your phone
-
-The hub listens on `127.0.0.1` only. [Tailscale](https://tailscale.com) gives your phone a private HTTPS address to it without opening your PC to the internet.
-
-1. Install Tailscale on the PC and on the phone and sign in to the same account.
-2. Set `HUB_PASSWORD` in `.env` and restart the hub. Do this **before** `tailscale serve`: without a password the hub answers only requests addressed to `localhost`, and refuses requests that come through Tailscale.
-3. On the PC run `tailscale serve --bg 4321`.
-4. On the phone open `https://<pc>.<tailnet>.ts.net` and log in.
-5. Use the browser's **Add to Home Screen** to install it as an app.
-
-Runners on other machines use that same `https://...ts.net` address as their hub URL, so those machines need Tailscale installed and signed in to the same account.
 
 ## Start automatically
 
-Two scripts, run from PowerShell in the project folder (add `-Remove` to undo, `-DryRun` to only print what would be registered). Running a script again replaces the existing task. `-Role hub` must be run in PowerShell **as administrator** (right-click PowerShell, Run as administrator); `-Role runner` does not need it.
+- **Devices:** `install-device.cmd` takes care of it. The Windows task "Taskpilot Runner" starts Taskpilot when you log in, and looks every 5 minutes whether it still runs.
+- **Hub in Docker:** starts with Docker Desktop.
+- **Hub without Docker:** open PowerShell **as administrator** in the project folder and run the line below. The task "Taskpilot Hub" then starts the hub at boot, before anyone logs in. It asks once for your Windows password.
 
 ```powershell
-.\scripts\install-autostart.ps1 -Role hub      # task "Taskpilot Hub": starts at boot, asks once for your Windows password
-.\scripts\install-autostart.ps1 -Role runner   # task "Taskpilot Runner": starts when you log in
+powershell -ExecutionPolicy Bypass -File scripts\install-autostart.ps1 -Role hub
 ```
 
-Both restart the process up to 3 times, a minute apart, if it crashes. If PowerShell blocks the script, run it with `powershell -ExecutionPolicy Bypass -File scripts\install-autostart.ps1 -Role hub`. Pair the runner once with `start-runner.cmd` before installing its task, because a scheduled task cannot answer the pairing prompt.
+Add `-Remove` to undo it, or `-DryRun` to only see what it would do.
 
-To bring everything back after a power cut, also set the PC's BIOS/UEFI option **Restore on AC power loss = On** (the name varies: "AC Back", "After Power Loss"). The hub is then up at boot, so the board is reachable from your phone. The runner starts when you log in, and until then tasks for that device wait ("Waiting for <device> to come online"). Once you log in, they start and tasks that were running resume from their saved session.
+To bring everything back after a power cut, also set the PC's BIOS/UEFI option **Restore on AC power loss = On** (the name varies: "AC Back", "After Power Loss"). Devices connect when you log in to Windows. Until then their boards are greyed out. Tasks that were running then resume from their saved session.
 
 ## When Claude hits its limit or the network drops
 
-- **Usage limit:** the runner pauses, the UI shows the device as paused, and the waiting tasks resume by themselves when the limit resets. Nothing is lost.
-- **Network drop:** agents pause until the internet is back. If only the hub is unreachable, the runner keeps working and stores events locally, then sends them when the connection returns so the board catches up.
-- **Runner or PC restarts:** tasks that were running are resumed from their saved session.
-- **Device offline:** its cards show "Waiting for <device>". You can still delete a task; the cleanup waits for the device.
+- **Usage limit:** the device pauses, the board shows it, and the waiting tasks resume by themselves when the limit resets. Nothing is lost.
+- **Network drop:** agents pause until the internet is back. If only the hub is unreachable, the device keeps working and stores events locally, then sends them when the connection returns so the board catches up.
+- **Device restarts:** tasks that were running are resumed from their saved session.
 
 ## How a task runs
 
@@ -122,14 +125,52 @@ To bring everything back after a power cut, also set the PC's BIOS/UEFI option *
    The agent may only change files in the task's folders. It cannot commit, push, or switch branches itself.
 3. Every tool call (read, edit, command, plan update) becomes a line in the activity log.
 4. When the agent is done, Taskpilot commits, pushes, and opens a PR, and the task moves to **Needs your review**.
-5. Review the PR. Then click **Approve**: if the device has a `githubToken` in `runner/config.json`, the runner merges the pull request. Otherwise the task is marked done, and the log and the pull request link remind you to merge it on GitHub yourself. To send the agent back to work on the same branch, write in **Ask for changes** and click **Send to agent**.
+5. Review the PR. Then click **Approve**: if the device has a `githubToken` in `runner/config.json`, the device merges the pull request. Otherwise the task is marked done, and the log and the pull request link remind you to merge it on GitHub yourself. To send the agent back to work on the same branch, write in **Ask for changes** and click **Send to agent**.
+
+## Device settings
+
+`runner/config.json` is created when you set up the device. These keys can be edited by hand. Double-click `install-device.cmd` afterwards to restart Taskpilot with them.
+
+| Key | What it does |
+|---|---|
+| `hubUrl`, `deviceName`, `token`, `deviceId` | Set by the setup page. Keep `token` private. |
+| `uiPort` | Port of the device's own page (default 4320). |
+| `maxConcurrent` | How many agents run at once on this device (default 2). |
+| `allowedRoots` | Folders the hub may connect or clone into on this device (default: your user home folder). |
+| `githubToken` | Optional. Opens and merges pull requests. Fine-grained token with **Pull requests** and **Contents** read/write on your repos. Without it, branches are still pushed and you get a "Create pull request" link. |
+| `claude` | `{ "bin": "claude", "prefixArgs": [] }`. Set `bin` to the full path if `claude` is not on your PATH. |
+| `allowedTools` | Tools the agent may use without asking. `null` means the default: file tools, Bash, TodoWrite and `ask_user`. git commit/push are always blocked. |
+
+When this file is first created, the old settings `GITHUB_TOKEN`, `MAX_CONCURRENT`, `CLAUDE_BIN` and `CLAUDE_ALLOWED_TOOLS` are copied from `.env`, if they are there.
+
+## Troubleshooting
+
+**See what a device is doing.** Remove the hidden copy, then double-click `start-runner.cmd`: it runs Taskpilot in a window with its messages. Afterwards close the window and double-click `install-device.cmd` again.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install-autostart.ps1 -Role runner -Remove
+```
+
+This is also how you uninstall: it stops Taskpilot and removes the Windows task and the Start Menu entry. Your settings and tasks stay.
+
+**"Taskpilot is already running on this device, or port 4320 is in use".** Only one copy can run per device. Open the one that runs from the Start Menu. If another program uses the port, set another `uiPort`.
+
+**Connect a device again**, for example after it was removed by mistake. Open Taskpilot on it from the Start Menu and fill in the setup page. It comes back as the same device with its boards and folders. Tasks that were not finished show "Device removed", and **Retry** continues them.
+
+**Pair with a code instead of the password.** In **Devices**, click **Add device**, then **Use a pairing code instead**. The code works once and expires in 10 minutes. On the device, remove the hidden copy as above, run `start-runner.cmd --pair` in a terminal and enter the hub address, the code and a name. On a device that was already paired, this too stops unfinished tasks with "Device removed", and **Retry** continues them.
+
+**Boards ended up on the wrong device**, for example after a reinstall that was set up as a new device. In **Devices**, an offline device has a **Move to…** menu that hands its boards, folders and tasks to another device. The folders must exist there at the same path. Tasks that were running stop, and **Retry** runs them on the new device. For a removed device, call the API: `POST /api/devices/<old device id>/move-to` with the JSON body `{"targetDeviceId": "<new device id>"}`.
+
+**"running scripts is disabled on this system"** when you type `npm` in PowerShell: use the `.cmd` files, or `npm.cmd run hub`.
 
 ## Project layout
 
 ```
 server/   Hub: API, live updates, devices and pairing, scheduling
-runner/   Runner: runs claude -p, git and GitHub on each device
-web/      Frontend: index.html, app.css, app.js (served by the hub)
+runner/   Device: local page, runs claude -p, git and GitHub
+web/      Frontend: index.html, app.css, app.js (served by the hub and by each device)
+shared/   Code that the hub and the devices both use
+scripts/  Windows install scripts
 ```
 
 ## Safety notes
@@ -138,4 +179,4 @@ web/      Frontend: index.html, app.css, app.js (served by the hub)
 - The hub listens on `127.0.0.1` only unless you set `HOST`, which then requires `HUB_PASSWORD`.
 - **Anyone with the hub password can make agents run commands on every paired device.** Treat it like the password of those machines, and use a long one.
 - Without a password, the hub answers only requests addressed to `localhost` (other web pages cannot reach it through your browser), and every change must be sent as JSON.
-- The hub stores data in `data/db.json`. Each runner keeps its state in `runner/data/`, cloned repos in `runner/workspace/` and worktrees in `runner/.taskpilot/`. All are git-ignored.
+- The hub stores data in `data/db.json`. Each device keeps its state in `runner/data/`, cloned repos in `runner/workspace/` and worktrees in `runner/.taskpilot/`. All are git-ignored.

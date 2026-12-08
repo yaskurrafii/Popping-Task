@@ -1,6 +1,6 @@
 # Taskpilot hub in Docker: `api` (the hub) and `web` (nginx with the UI).
 # Runners are not in Docker: they need your repos, your `claude` login and your git login,
-# so run them on each device with start-runner.cmd.
+# so install them on each device with install-device.cmd.
 #
 #   docker compose up -d --build     start (and rebuild after an update)
 #   docker compose logs -f api       follow the hub log

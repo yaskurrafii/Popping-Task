@@ -1,5 +1,5 @@
 'use strict';
-const { test } = require('node:test');
+const { test, after } = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs');
 const os = require('os');
@@ -11,7 +11,13 @@ const config = require('../runner/config');
 const outboxLib = require('../runner/outbox');
 const hubclient = require('../runner/hubclient');
 
-const tmp = (p) => fs.mkdtempSync(path.join(os.tmpdir(), p));
+const tempDirs = [];
+const tmp = (p) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), p));
+  tempDirs.push(dir);
+  return dir;
+};
+after(() => { for (const d of tempDirs) fs.rmSync(d, { recursive: true, force: true, maxRetries: 5 }); });
 const silent = { log() {}, error() {} };
 const FAST = [10, 20];
 

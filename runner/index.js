@@ -1,6 +1,7 @@
 'use strict';
 // Taskpilot runner: connects out to the hub, receives commands, runs agents and reports events.
-// Usage: node runner/index.js [--pair]
+// Started directly it runs the device app (device.js): the runner plus the local page.
+// Usage: node runner/index.js [--pair]   (--pair: pair in the terminal with a code from the hub)
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -140,17 +141,22 @@ function wire({ cfg, dataDir, workspace, outbox, store, agent, pauser, asks, onR
 }
 
 async function main() {
+  const device = require('./device'); // here, because device.js needs this file's exports
   // A first config is seeded from the settings the single-process Taskpilot kept in .env.
   const cfg = config.load(DIR, { envFile: path.join(DIR, '..', '.env') });
-  lock(path.join(DIR, 'data'))(); // refuse early (before pairing) when another runner is running
-  if (!cfg.token || process.argv.includes('--pair')) await pairInteractively(cfg);
+  if (process.argv.includes('--pair')) {
+    // Refuse before pairing when the app is running: a new token would cut off the one it uses.
+    lock(path.join(DIR, 'data'))();
+    await device.checkPort(cfg.uiPort);
+    await pairInteractively(cfg);
+  }
 
-  const runner = await startRunner({ cfg, onRemoved: () => process.exit(1) });
-  console.log('Runner connected to ' + cfg.hubUrl + '. Press Ctrl+C to stop.');
+  const app = await device.start({ dir: DIR, cfg });
+  console.log('Taskpilot is running at ' + app.url + '. Press Ctrl+C to stop.');
 
   process.on('SIGINT', async () => {
     console.log('\nStopping...');
-    await runner.stop();
+    await app.stop();
     process.exit(0);
   });
 }

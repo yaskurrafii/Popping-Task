@@ -516,3 +516,32 @@ for (const [name, onRejected] of Object.entries({
     assert.match(String(log.mock.calls[0].arguments), /boom/);
   });
 }
+
+// The rest of the body must be read, or the next request on the connection gets no answer.
+const HUBS_THAT_LEAVE_THE_BODY = {
+  'the hub is unreachable': async () => 'http://127.0.0.1:' + await freePort(),
+  'the hub answers without reading it': async () => {
+    const server = net.createServer((s) => {
+      s.on('error', () => {});
+      s.once('data', () => { s.pause(); s.end('HTTP/1.1 413 Too Large\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}', () => s.destroy()); });
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    cleanup.push(() => new Promise((r) => server.close(r)));
+    return 'http://127.0.0.1:' + server.address().port;
+  }
+};
+for (const [name, start] of Object.entries(HUBS_THAT_LEAVE_THE_BODY)) {
+  test('a large body when ' + name + ': the next request on the same connection is answered', async () => {
+    const ui = await startUi({ hubUrl: await start(), token: 'tok' });
+    const socket = net.connect(ui.port, '127.0.0.1');
+    cleanup.push(() => socket.destroy());
+    let text = '';
+    socket.on('error', () => {});
+    socket.on('data', (d) => { text += d; });
+    const host = 'Host: 127.0.0.1:' + ui.port + '\r\n';
+    socket.write('POST /api/tasks HTTP/1.1\r\n' + host + 'Content-Type: application/json\r\nContent-Length: 5000000\r\n\r\n' + 'x'.repeat(5e6));
+    socket.write('GET /local/status HTTP/1.1\r\n' + host + '\r\n');
+    await until(() => text.includes('"paired":true'));
+    assert.match(text, /^HTTP\/1\.1 (502|413) /);
+  });
+}

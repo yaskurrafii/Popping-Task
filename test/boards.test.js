@@ -1,6 +1,9 @@
 'use strict';
 const { test, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const { startHub } = require('./helpers');
 const devices = require('../server/devices');
 const scheduler = require('../server/scheduler');
@@ -8,13 +11,15 @@ const boards = require('../server/boards');
 
 const MSG = 'Boards can only be changed from the device that owns them';
 let hub, cookie;
+const tempDirs = [];
 beforeEach(async () => {
   hub = await startHub({ password: 'pw' });
   cookie = await hub.login();
 });
 afterEach(async () => {
   devices.setNow(null);
-  await hub.close();
+  await hub.close(); // also writes to the folder the store loaded last, so remove folders after it
+  for (const d of tempDirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
 });
 
 // A device with its token, made online by a runner ping.
@@ -301,11 +306,9 @@ test('old board without devices gets its owner at the first pairing', async () =
 });
 
 test('the hub runs the migration when it starts', async () => {
-  const fs = require('fs');
-  const os = require('os');
-  const path = require('path');
   const { createHub } = require('../server/index');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'taskpilot-boards-'));
+  tempDirs.push(dir);
   fs.writeFileSync(path.join(dir, 'db.json'), JSON.stringify({
     devices: [{ id: 'd_1', name: 'Laptop', tokenHash: 'x', removed: false }],
     folders: [{ id: 'f_1', name: 'app', deviceId: 'd_1', path: '/app' }],
@@ -316,7 +319,6 @@ test('the hub runs the migration when it starts', async () => {
     assert.strictEqual(again.store.board('b_old').deviceId, 'd_1');
   } finally {
     await again.close();
-    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

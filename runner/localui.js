@@ -155,6 +155,9 @@ async function create({ port, webDir, getConfig, onPair, onRejected }) {
     };
     out.setSocketKeepAlive(true, 30000); // notice a hub that vanished while a stream is open
     out.on('error', fail);
+    // Read what the hub did not take of the body, or the browser's next request on this connection
+    // gets no answer.
+    out.on('close', () => { req.unpipe(out); req.resume(); });
     out.on('upgrade', (hubRes, socket) => { socket.destroy(); fail(); }); // never asked for
     out.on('response', (hubRes) => {
       if (hubRes.statusCode < 200) return fail(); // not a final answer, and writeHead throws below 100

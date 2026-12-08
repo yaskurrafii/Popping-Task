@@ -60,19 +60,34 @@ function clone(url, dest) {
   return git(['clone', url, dest], path.dirname(dest), { timeout: 10 * 60 * 1000 });
 }
 
-async function addWorktree(repoRoot, wtPath, branch) {
-  fs.mkdirSync(path.dirname(wtPath), { recursive: true });
-  const exists = await git(['rev-parse', '--verify', '--quiet', 'refs/heads/' + branch], repoRoot).then(() => true, () => false);
-  if (exists) return git(['worktree', 'add', wtPath, branch], repoRoot);
-  return git(['worktree', 'add', '-b', branch, wtPath, 'HEAD'], repoRoot);
+// git can fail when another process changes the list of worktrees of the same repo, so those changes
+// wait for each other.
+const changing = new Map(); // repo root -> promise of its last change
+function inTurn(repoRoot, change) {
+  const key = path.resolve(repoRoot).toLowerCase();
+  const run = (changing.get(key) || Promise.resolve()).then(change);
+  const ended = run.then(() => {}, () => {}).then(() => { if (changing.get(key) === ended) changing.delete(key); });
+  changing.set(key, ended);
+  return run;
 }
 
-async function removeWorktree(repoRoot, wtPath) {
-  if (!fs.existsSync(wtPath)) {
-    await git(['worktree', 'prune'], repoRoot).catch(() => {});
-    return;
-  }
-  await git(['worktree', 'remove', '--force', wtPath], repoRoot);
+function addWorktree(repoRoot, wtPath, branch) {
+  return inTurn(repoRoot, async () => {
+    fs.mkdirSync(path.dirname(wtPath), { recursive: true });
+    const exists = await git(['rev-parse', '--verify', '--quiet', 'refs/heads/' + branch], repoRoot).then(() => true, () => false);
+    if (exists) return git(['worktree', 'add', wtPath, branch], repoRoot);
+    return git(['worktree', 'add', '-b', branch, wtPath, 'HEAD'], repoRoot);
+  });
+}
+
+function removeWorktree(repoRoot, wtPath) {
+  return inTurn(repoRoot, async () => {
+    if (!fs.existsSync(wtPath)) {
+      await git(['worktree', 'prune'], repoRoot).catch(() => {});
+      return;
+    }
+    await git(['worktree', 'remove', '--force', wtPath], repoRoot);
+  });
 }
 
 // Commit everything in the worktree. Returns null when there is nothing to commit.

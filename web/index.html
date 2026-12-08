@@ -21,7 +21,7 @@
         <div class="logo"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 11l3 3 8-8"/><path d="M20 12v7a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h9"/></svg></div>
         <span class="brand-name">Taskpilot</span>
       </div>
-      <div class="topbar-right">
+      <div class="topbar-right" id="topbar-right" hidden>
         <div class="badges" id="header-badges"></div>
         <button type="button" class="btn-light sm" data-action="open-devices" aria-haspopup="dialog"><span id="devices-btn-text">Devices</span></button>
         <button type="button" class="btn-text" data-action="logout" id="logout-btn" hidden>Log out</button>
@@ -30,24 +30,21 @@
 
     <div id="limit-banners" class="banners"></div>
 
-    <div class="banner" id="conn-banner" hidden>Lost connection to the Taskpilot server. Reconnecting…</div>
+    <div class="banner" id="conn-banner" role="status" hidden>Cannot reach the hub. Trying again…</div>
 
     <div class="layout">
       <nav class="sidebar" id="sidebar" aria-label="Boards">
         <h2 class="eyebrow" id="board-count">Boards</h2>
         <div id="board-list" class="board-list"></div>
-        <button type="button" class="btn-dashed" data-action="open-board-modal" aria-haspopup="dialog">
+        <button type="button" class="btn-dashed" data-action="open-board-modal" id="new-board-btn" aria-haspopup="dialog" hidden>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
           New board
         </button>
+        <p class="muted board-hint" id="new-board-hint" hidden>Create boards from Taskpilot on your PC or laptop.</p>
       </nav>
 
       <main class="main">
-        <section id="empty-state" class="empty-card" hidden>
-          <h1 class="h1">Create your first board</h1>
-          <p>A board groups the folders an agent may work in. Each folder is its own git repo, and changes are pushed to that folder's repo.</p>
-          <button type="button" class="btn-primary" data-action="open-board-modal">New board</button>
-        </section>
+        <section id="empty-state" class="empty-card" hidden></section>
 
         <div id="board-view" hidden>
           <section aria-label="Board info" class="board-head">
@@ -62,23 +59,28 @@
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
                 Connect folder
               </button>
-              <button type="button" class="btn-text danger" data-action="delete-board">Delete board</button>
+              <button type="button" class="btn-text" data-action="rename-board" id="rename-board-btn">Rename</button>
+              <button type="button" class="btn-text danger" data-action="delete-board" id="delete-board-btn">Delete board</button>
             </div>
             <div class="panel" id="folder-panel" hidden>
               <form class="row-form" data-form="connect-folder">
-                <label for="folder-device" class="label">Device</label>
-                <select id="folder-device" class="input select"></select>
                 <label for="folder-input" class="label">Folder path or GitHub URL</label>
                 <input id="folder-input" type="text" class="input" autocomplete="off" placeholder="C:\projects\web  or  https://github.com/you/api">
                 <button type="submit" class="btn-dark">Connect</button>
               </form>
-              <p class="small muted" id="folder-nodevice" hidden style="margin:0">No devices yet. Use Devices in the header to add one.</p>
               <p class="form-error" id="folder-error" hidden></p>
               <div id="folder-suggestions" class="chip-row"></div>
             </div>
           </section>
 
-          <section aria-label="New task" class="composer">
+          <section id="board-offline" class="empty-card" role="status" hidden>
+            <h2 class="h2" id="board-offline-title"></h2>
+            <p id="board-offline-text"></p>
+          </section>
+
+          <p id="no-folders" class="panel no-folders" hidden></p>
+
+          <section aria-label="New task" class="composer" id="composer">
             <label for="task-input" class="sr-only">New task</label>
             <textarea id="task-input" rows="2" placeholder="Describe a task for the agent… e.g. Add a login endpoint and wire it to the web form. First line becomes the title."></textarea>
             <div class="composer-bar">
@@ -127,8 +129,6 @@
           <legend class="label strong">Folders <span class="muted">· pick at least one</span></legend>
           <div id="board-folder-options" class="option-list"></div>
           <form class="row-form" data-form="modal-folder">
-            <label for="modal-folder-device" class="sr-only">Device</label>
-            <select id="modal-folder-device" class="input select"></select>
             <label for="modal-folder-input" class="sr-only">Add a folder path or GitHub URL</label>
             <input id="modal-folder-input" type="text" class="input" autocomplete="off" placeholder="Add a folder: local path or GitHub URL">
             <button type="submit" class="btn-light" id="modal-folder-btn">Add</button>
@@ -218,16 +218,23 @@
     </div>
     <div class="dialog-body">
       <div id="device-list" class="device-list"></div>
-      <div class="pair-box" id="pair-box" hidden>
-        <div class="pair-code" id="pair-code" aria-live="polite"></div>
-        <div class="small muted" id="pair-count"></div>
-        <p class="small" style="margin:0">On the device, run start-runner.cmd and enter this code</p>
+      <div class="add-box" id="add-box" hidden>
+        <p>On that PC or laptop, double-click install-device.cmd and follow the page that opens.</p>
+        <details id="pair-details">
+          <summary>Use a pairing code instead</summary>
+          <div class="pair-box">
+            <div class="pair-code" id="pair-code" aria-live="polite"></div>
+            <div class="small muted" id="pair-count"></div>
+            <p class="small">On the device, run <span class="mono">start-runner.cmd --pair</span> and enter this code</p>
+            <button type="button" class="btn-light" data-action="new-pair-code">New code</button>
+          </div>
+        </details>
       </div>
       <p class="form-error" id="devices-error" role="alert" hidden></p>
     </div>
-    <div class="dialog-foot">
+    <div class="dialog-foot" id="devices-foot">
       <span></span>
-      <button type="button" class="btn-primary" data-action="add-device" id="add-device-btn">Add device</button>
+      <button type="button" class="btn-primary" data-action="add-device">Add device</button>
     </div>
   </div>
 </div>

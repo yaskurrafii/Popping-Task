@@ -10,6 +10,7 @@ afterEach(async () => { if (hub) await hub.close(); hub = null; });
 // Open /api/events and collect the parsed state events.
 function listen(headers) {
   const events = [];
+  const state = { ended: false };
   let req;
   const ready = new Promise((resolve) => {
     req = http.get(hub.url + '/api/events', { headers }, (res) => {
@@ -25,10 +26,12 @@ function listen(headers) {
           if (m) events.push(JSON.parse(m[1]));
         }
       });
+      res.on('end', () => { state.ended = true; });
+      res.on('close', () => { state.ended = true; });
       resolve();
     });
   });
-  return { events, ready, close: () => req.destroy() };
+  return { events, state, ready, close: () => req.destroy() };
 }
 
 const until = async (fn) => {
@@ -154,4 +157,62 @@ test('pair-login with a known deviceId keeps the id and replaces the token', asy
   assert.notStrictEqual(second.json.token, first.json.token);
   assert.strictEqual((await hub.fetchJson('/api/state', { device: first.json.token })).status, 401);
   assert.strictEqual((await hub.fetchJson('/api/state', { device: second.json.token })).status, 200);
+});
+
+// A stream whose access is gone ends and gets nothing more, even when nothing else changes.
+async function assertEnds(stream) {
+  const seen = stream.events.length;
+  await until(() => stream.state.ended);
+  hub.store.bus.emit('change');
+  await new Promise((r) => setTimeout(r, 500));
+  assert.strictEqual(stream.events.length, seen);
+}
+
+test('/api/events ends when the device is removed', async () => {
+  hub = await startHub({ password: 'pw' });
+  const cookie = await hub.login();
+  const { deviceId, token } = await hub.pairDevice('Laptop');
+  const s = listen({ 'X-Taskpilot-Device': token });
+  await s.ready;
+  await until(() => s.events.length === 1);
+  await hub.fetchJson('/api/devices/' + deviceId, { method: 'DELETE', cookie });
+  await assertEnds(s);
+  s.close();
+});
+
+test('/api/events ends when the device is paired again with a new token', async () => {
+  hub = await startHub({ password: 'pw' });
+  const first = await pairLogin({ password: 'pw', name: 'Laptop' });
+  const s = listen({ 'X-Taskpilot-Device': first.json.token });
+  await s.ready;
+  await until(() => s.events.length === 1);
+  await pairLogin({ password: 'pw', name: 'Laptop', deviceId: first.json.deviceId });
+  await assertEnds(s);
+  s.close();
+});
+
+test('/api/events ends when the session logs out', async () => {
+  hub = await startHub({ password: 'pw' });
+  const cookie = await hub.login();
+  const s = listen({ Cookie: cookie });
+  await s.ready;
+  await until(() => s.events.length === 1);
+  await hub.fetchJson('/api/logout', { method: 'POST', cookie });
+  await assertEnds(s);
+  s.close();
+});
+
+test('a null JSON body on pair-login and /runner/pair is a normal error, not a 500', async () => {
+  hub = await startHub({ password: 'pw' });
+  for (const p of ['/runner/pair-login', '/runner/pair']) {
+    const res = await fetch(hub.url + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: 'null' });
+    assert.ok(res.status === 400 || res.status === 401, p + ' ' + res.status);
+  }
+});
+
+test('pair-login adopts folders and tasks without a device for the first device', async () => {
+  hub = await startHub({ password: 'pw' });
+  hub.store.db.folders.push({ id: 'f1', name: 'old', path: 'C:/x', addedAt: 1 });
+  const res = await pairLogin({ password: 'pw', name: 'Laptop' });
+  assert.strictEqual(hub.store.db.folders[0].deviceId, res.json.deviceId);
 });

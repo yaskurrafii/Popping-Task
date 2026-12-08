@@ -57,7 +57,9 @@ async function readBody(req) {
     if (s.length > 1e6) throw new HttpError(413, 'Request too large');
   }
   if (!s) return {};
-  try { return JSON.parse(s); } catch (e) { throw bad('Invalid JSON'); }
+  let parsed;
+  try { parsed = JSON.parse(s); } catch (e) { throw bad('Invalid JSON'); }
+  return parsed && typeof parsed === 'object' ? parsed : {};
 }
 
 function str(v, max) {
@@ -67,10 +69,14 @@ function str(v, max) {
 // ---------- state ----------
 
 function publicState(viewer) {
+  return Object.assign({ viewer: viewer || null }, stateBody());
+}
+
+// The state every viewer gets (no viewer field).
+function stateBody() {
   const db = store.db;
   const now = Date.now();
   return {
-    viewer: viewer || null,
     now,
     folders: db.folders.map((f) => {
       const d = f.deviceId && devices.get(f.deviceId);
@@ -93,20 +99,37 @@ function publicState(viewer) {
   };
 }
 
-const clients = new Map(); // SSE response -> the viewer it was opened by
+const clients = new Map(); // SSE response -> {viewer, req} it was opened by
+
+// Is the access that opened a stream still valid (device not removed or re-paired, session alive)?
+function accessValid(c) {
+  if (c.viewer.role === 'device') {
+    const d = devices.byToken(String(c.req.headers['x-taskpilot-device']));
+    return !!d && d.id === c.viewer.deviceId;
+  }
+  return !hubAuth || hubAuth.check(c.req);
+}
+
+// End every stream whose access is no longer valid. Nothing is written to it.
+function sweepClients() {
+  for (const [res, c] of Array.from(clients)) {
+    if (accessValid(c)) continue;
+    clients.delete(res);
+    res.end();
+  }
+}
 let broadcastTimer = null;
 function broadcast() {
   if (broadcastTimer) return;
   broadcastTimer = setTimeout(() => {
     broadcastTimer = null;
+    sweepClients();
     if (!clients.size) return;
     // The state can be large: stringify it once, then put each distinct viewer in front of it.
-    const state = publicState(null);
-    delete state.viewer;
-    const rest = JSON.stringify(state).slice(1);
+    const rest = JSON.stringify(stateBody()).slice(1);
     const byViewer = new Map();
-    for (const [res, viewer] of clients) {
-      const key = JSON.stringify(viewer);
+    for (const [res, c] of clients) {
+      const key = JSON.stringify(c.viewer);
       if (!byViewer.has(key)) byViewer.set(key, 'event: state\ndata: {"viewer":' + key + ',' + rest + '\n\n');
       res.write(byViewer.get(key));
     }
@@ -184,7 +207,7 @@ route('GET', /^\/api\/state$/, (req) => publicState(req.viewer));
 route('GET', /^\/api\/events$/, (req, res) => {
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
   res.write('event: state\ndata: ' + JSON.stringify(publicState(req.viewer)) + '\n\n');
-  clients.set(res, req.viewer);
+  clients.set(res, { viewer: req.viewer, req });
   const ping = setInterval(() => res.write(': ping\n\n'), 20000);
   req.on('close', () => { clearInterval(ping); clients.delete(res); });
   return undefined;
@@ -368,6 +391,7 @@ route('GET', /^\/api\/devices$/, () => devices.publicList());
 
 route('DELETE', /^\/api\/devices\/([\w-]+)$/, (req, res, m) => {
   devices.remove(m[1]);
+  sweepClients();
   return { ok: true };
 });
 
@@ -383,6 +407,7 @@ route('POST', /^\/api\/devices\/([\w-]+)\/move-to$/, async (req, res, m) => {
 route('POST', /^\/runner\/pair$/, async (req) => {
   const body = await readBody(req);
   const out = devices.pair(body.code, body.name, body.deviceId);
+  sweepClients();
   scheduler.migrateOnPair(devices.get(out.deviceId));
   return out;
 });
@@ -393,6 +418,7 @@ route('POST', /^\/runner\/pair-login$/, async (req) => {
   if (!hubAuth.passwordSet) throw bad('Set HUB_PASSWORD on the hub first');
   hubAuth.verify(body.password);
   const out = devices.register(body.name, body.deviceId);
+  sweepClients();
   scheduler.migrateOnPair(devices.get(out.deviceId));
   return out;
 });
@@ -509,6 +535,7 @@ async function createHub(opts) {
       }
       if (req.method === 'POST' && url.pathname === '/api/logout') {
         auth.logout(req, res);
+        sweepClients();
         return sendJson(res, 200, { ok: true });
       }
       if (url.pathname.startsWith('/api/')) {
@@ -554,6 +581,7 @@ async function createHub(opts) {
   };
   let lastSig = liveSig();
   const watchTimer = setInterval(() => {
+    sweepClients(); // sessions expire without any request
     const sig = liveSig();
     if (sig !== lastSig) { lastSig = sig; broadcast(); }
   }, opts.watchMs || 5000);

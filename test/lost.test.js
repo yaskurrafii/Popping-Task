@@ -23,7 +23,7 @@ async function until(fn, ms = 15000) {
     if (await fn()) return;
     await new Promise((r) => setTimeout(r, 20));
   }
-  throw new Error('timed out waiting for condition');
+  throw new Error('timed out waiting for ' + fn);
 }
 
 beforeEach(async () => {
@@ -148,6 +148,22 @@ test('tasks.json and its copy are damaged: the hub shows the task as failed, and
   script(RESULT, { exit: 0 });
   assert.strictEqual((await hub.fetchJson('/api/tasks/' + t.id + '/retry', { method: 'POST', cookie, body: {} })).status, 200);
   await until(() => t.status === 'review');
+});
+
+test('the same when the hub did not hear that the run command was handled: the device will not run it again', async () => {
+  const enqueue = devices.enqueue;
+  let run;
+  devices.enqueue = (id, cmd) => { run = enqueue(id, cmd); return run; };
+  let t;
+  try { t = await cutOff(); } finally { devices.enqueue = enqueue; }
+  assert.strictEqual(run.type, 'run');
+  hub.store.db.commands[paired.deviceId] = [run]; // as if the ack had been lost with the connection
+  damage('tasks.json', 'tasks.json.bak');
+  await startNow();
+  await until(() => !hub.store.db.commands[paired.deviceId].length);
+  await until(() => t.status === 'failed');
+  assert.strictEqual(t.error, LOST);
+  assert.strictEqual(runs().length, 1);
 });
 
 test('a damaged outbox.json: what it would have told the hub is reported again from tasks.json', async () => {

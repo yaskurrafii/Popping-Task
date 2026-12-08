@@ -77,7 +77,7 @@ async function startRunner({ cfg, dir, onRemoved, clock, netCheck, legacyWorktre
     agent.setAskServer(asks);
     pairing.check({ dataDir, token: cfg.token, store, agent, group: outbox.files, error });
     // Last: it resumes agents, so nothing that can fail (a locked file) may come after it.
-    await recovery.recover({ store, agent, login, cfg, outbox, pauser });
+    await recovery.recover({ store, agent, login, cfg, outbox, pauser, commands });
     return wire({ cfg, outbox, store, agent, commands, pauser, login, asks, onRemoved, clientOpts, unlock });
   } catch (e) {
     if (pauser) pauser.stop();

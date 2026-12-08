@@ -4,6 +4,7 @@
 // named by env FAKE_CLAUDE_SCRIPT, one entry at a time:
 //   {line: <object>}            print it as one stream-json line
 //   {sleep: ms}                 wait
+//   {waitFor: path}             wait until the file exists
 //   {write: {file, text}}       write a file relative to the working directory
 //   {ask: {question, options}}  call ask_user on the taskpilot MCP server from --mcp-config
 //                               and wait for the answer ("{{answer}}" in later entries is replaced by it)
@@ -69,6 +70,7 @@ async function main() {
   for (const step of script) {
     if (step.line) process.stdout.write(fill(JSON.stringify(step.line)) + '\n');
     else if (step.sleep) await new Promise((r) => setTimeout(r, step.sleep));
+    else if (step.waitFor) while (!fs.existsSync(step.waitFor)) await new Promise((r) => setTimeout(r, 20));
     else if (step.write) fs.writeFileSync(path.resolve(step.write.file), fill(step.write.text));
     else if (step.ask) answer = JSON.stringify(await askUser(step.ask)).slice(1, -1);
     else if (step.git) execFileSync('git', step.git, { stdio: 'ignore', windowsHide: true });

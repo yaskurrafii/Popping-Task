@@ -117,6 +117,9 @@ function create(dir, outbox, { error } = {}) {
     if (ADOPT_STATUSES.includes(p.status)) t.status = p.status;
     t.adopted = true;
     snapshot(t); // these are the hub's own values: nothing to report back
+    // Except what the hub does not have: it ignored this device's reports while the task was elsewhere.
+    if (t.branch && !p.branch) delete sent.get(t.id).branch;
+    if ((t.worktrees || []).length && !(p.worktrees && p.worktrees.length)) delete sent.get(t.id).worktrees;
     save();
     return t;
   }

@@ -367,7 +367,7 @@ function problem(t) {
   return '';
 }
 
-async function recover({ store, agent, login, cfg = {}, outbox = null, pauser = null }) {
+async function recover({ store, agent, login, cfg = {}, outbox = null, pauser = null, commands = null }) {
   if (pauser) pauser.restore(); // paused tasks are left to their timers
   for (const t of store.db.tasks.slice()) {
     if (t.status !== 'doing') continue;
@@ -397,7 +397,7 @@ async function recover({ store, agent, login, cfg = {}, outbox = null, pauser = 
   if (outbox) {
     // The unfinished tasks as they are now: the events before this one have told the hub the rest.
     const tasks = store.db.tasks.filter((t) => t.status === 'doing' || t.status === 'paused' || t.finishing).map((t) => t.id);
-    outbox.push({ type: 'device.status', claudeOk, maxConcurrent: cfg.maxConcurrent, limit: pauser ? pauser.currentLimit() : null, tasks });
+    outbox.push({ type: 'device.status', claudeOk, maxConcurrent: cfg.maxConcurrent, limit: pauser ? pauser.currentLimit() : null, tasks, handled: commands ? commands.handledIds() : [] });
   }
 }
 

@@ -140,14 +140,15 @@ function ownedTask(device, ev) {
 // A runner that starts says which unfinished tasks it has (`known`; older ones do not). Any other task
 // that is doing or paused here was lost on the device, and nothing would ever end it. Events arrive in
 // order, so what the device reported about a task before it started is already applied. A queued task
-// is not affected, and a command that is still in the queue and starts the agent will do so.
+// is not affected, and a command that is still in the queue and starts the agent will do so, unless the
+// device has `handled` it and only its ack is missing: it skips that one.
 const LOST = 'The device lost track of this task. Click Retry to run it again';
 const STARTS_AGENT = ['run', 'retry', 'resume', 'nudge', 'changes'];
-function failLost(device, known) {
+function failLost(device, known, handled) {
   const queued = (store.db.commands && store.db.commands[device.id]) || [];
   for (const t of store.db.tasks) {
     if (t.deviceId !== device.id || (t.status !== 'doing' && t.status !== 'paused') || known.includes(t.id)) continue;
-    if (queued.some((c) => c.taskId === t.id && STARTS_AGENT.includes(c.type))) continue;
+    if (queued.some((c) => c.taskId === t.id && !handled.includes(c.id) && STARTS_AGENT.includes(c.type))) continue;
     const error = boards.foreignTask(t) || LOST; // a foreign task cannot be retried
     Object.assign(t, { status: 'failed', error, pause: null, question: null });
     store.log(t, 'Error', 'The agent stopped', { mono: error });
@@ -186,7 +187,7 @@ function applyEvent(device, ev) {
       if (typeof ev.claudeOk === 'boolean' || ev.claudeOk === null) device.claudeOk = ev.claudeOk;
       if ('limit' in ev) { const l = cleanLimit(ev.limit); if (l !== DROP) device.limit = l; }
       if (Number.isInteger(ev.maxConcurrent) && ev.maxConcurrent > 0) device.maxConcurrent = Math.min(ev.maxConcurrent, 64);
-      if (Array.isArray(ev.tasks)) failLost(device, ev.tasks);
+      if (Array.isArray(ev.tasks)) failLost(device, ev.tasks, Array.isArray(ev.handled) ? ev.handled : []);
       store.save();
       return;
     }

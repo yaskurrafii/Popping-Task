@@ -25,7 +25,10 @@ async function until(fn, ms = 15000) {
     if (await fn()) return;
     await new Promise((r) => setTimeout(r, 20));
   }
-  throw new Error('timed out waiting for condition');
+  throw new Error('timed out waiting for ' + fn + '\n' + JSON.stringify({
+    devices: devices.publicList(), commands: hub.store.db.commands, hub: hub.store.db.tasks,
+    running: runner && runner.agent.runningIds(), laptop: runner && runner.store.db.tasks, errors
+  }, null, 1));
 }
 
 // The laptop's connection to the hub, which can be cut.
@@ -38,14 +41,23 @@ async function connection(url) {
     for (const [x, y] of [[a, b], [b, a]]) {
       sockets.add(x);
       x.on('error', () => {});
-      x.on('close', () => { sockets.delete(x); y.destroy(); });
       x.pipe(y);
     }
+    // The hub still reads what was sent before the laptop's side closed, and then closes its own side.
+    a.on('close', () => { sockets.delete(a); b.unpipe(a); b.resume(); b.end(); });
+    b.on('close', () => { sockets.delete(b); a.destroy(); });
+    a.hub = b;
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   return {
     url: 'http://127.0.0.1:' + server.address().port,
-    cut() { up = false; for (const s of sockets) s.destroy(); },
+    // Resolves when the hub has handled every request that was on its way: one that it handles later
+    // would make the laptop count as online again.
+    async cut() {
+      up = false;
+      for (const s of sockets) if (s.hub) s.destroy();
+      await until(() => !sockets.size);
+    },
     restore() { up = true; },
     close: () => new Promise((r) => { for (const s of sockets) s.destroy(); server.close(r); })
   };
@@ -117,9 +129,9 @@ const worktree = (t) => path.join(base, 'laptop', '.taskpilot', 'worktrees', t.k
 test('the old device stops a moved task and keeps its worktree; a restart does not resume it; moved back, Retry continues it', async () => {
   script({ write: { file: 'half.txt', text: 'half' } }, { sleep: 60000 });
   const t = await newTask('Job');
-  await until(() => t.status === 'doing' && fs.existsSync(path.join(worktree(t), 'half.txt')));
+  await until(() => t.status === 'doing' && t.branch && fs.existsSync(path.join(worktree(t), 'half.txt')));
   const other = { id: 't_gone' };
-  link.cut();
+  await link.cut();
   devices.enqueue(laptop.deviceId, { type: 'nudge', taskId: t.id, payload: {} });
   devices.enqueue(laptop.deviceId, { type: 'delete', taskId: other.id, payload: {} });
   await move(laptop, pc);
@@ -152,11 +164,11 @@ test('a moved task that is being committed is not committed or pushed, and a res
   const started = path.join(base, 'hook.log');
   const hook = path.join(repo, '.git', 'hooks', 'pre-commit');
   fs.mkdirSync(path.dirname(hook), { recursive: true });
-  fs.writeFileSync(hook, '#!/bin/sh\necho x > "' + started.split(path.sep).join('/') + '"\nsleep 5\n', { mode: 0o755 });
+  fs.writeFileSync(hook, '#!/bin/sh\necho x > "' + started.split(path.sep).join('/') + '"\nsleep 60\n', { mode: 0o755 });
   script({ write: { file: 'a.txt', text: 'a' } }, RESULT, { exit: 0 });
   const t = await newTask('Job');
-  await until(() => fs.existsSync(started));
-  link.cut();
+  await until(() => t.branch && fs.existsSync(started));
+  await link.cut();
   await move(laptop, pc);
   link.restore();
   await until(() => !queued(laptop).length);
@@ -170,12 +182,14 @@ test('a moved task that is being committed is not committed or pushed, and a res
 });
 
 test('a task that the old device finished unseen, or the new one finished, is the hub\'s version when it comes back', async () => {
-  script({ write: { file: 'a.txt', text: 'a' } }, { sleep: 1500 }, RESULT, { exit: 0 });
+  const go = path.join(base, 'go');
+  script({ write: { file: 'a.txt', text: 'a' } }, { waitFor: go }, RESULT, { exit: 0 });
   const one = await newTask('One');
   const two = await newTask('Two');
   await until(() => [one, two].every((t) => t.status === 'doing' && fs.existsSync(worktree(t))));
-  link.cut();
+  await link.cut();
   await move(laptop, pc);
+  fs.writeFileSync(go, '');
   await until(() => [one, two].every((t) => runner.store.task(t.id).status === 'review'));
   link.restore();
   await until(() => !queued(laptop).length);
@@ -195,7 +209,7 @@ test('moved away and back before the old device was online again: it stops, and 
   script({ sleep: 60000 });
   const t = await newTask('Job');
   await until(() => t.status === 'doing' && runner.store.task(t.id).sessionId);
-  link.cut();
+  await link.cut();
   await move(laptop, pc);
   await move(pc, laptop);
   link.restore();
@@ -204,6 +218,30 @@ test('moved away and back before the old device was online again: it stops, and 
   assert.strictEqual((await post('/api/tasks/' + t.id + '/retry')).status, 200);
   await until(() => t.status === 'review');
   assert.strictEqual(argv().length, 2);
+});
+
+test('moved away before the hub knew its branch: the hub gets the branch and worktree when the task is back', async () => {
+  const go = path.join(base, 'go');
+  const hook = path.join(repo, '.git', 'hooks', 'post-checkout'); // holds up the new worktree
+  fs.mkdirSync(path.dirname(hook), { recursive: true });
+  fs.writeFileSync(hook, '#!/bin/sh\nfor i in $(seq 300); do [ -f "' + go.split(path.sep).join('/') + '" ] && exit 0; sleep 0.1; done\n', { mode: 0o755 });
+  script({ sleep: 60000 });
+  const t = await newTask('Job');
+  await until(() => t.status === 'doing');
+  await link.cut();
+  fs.writeFileSync(go, '');
+  await until(() => runner.store.task(t.id).sessionId);
+  await move(laptop, pc);
+  link.restore();
+  await until(() => !queued(laptop).length);
+  assert.deepStrictEqual([t.branch, t.worktrees], [undefined, undefined], 'the events of the old device do not count');
+
+  await move(pc, laptop);
+  script(RESULT, { exit: 0 });
+  assert.strictEqual((await post('/api/tasks/' + t.id + '/retry')).status, 200);
+  await until(() => t.status === 'review');
+  assert.strictEqual(t.branch, git(worktree(t), 'rev-parse', '--abbrev-ref', 'HEAD'));
+  assert.deepStrictEqual(t.worktrees.map((w) => w.path), [worktree(t)]);
 });
 
 test('a command that this device app does not know is acked, and the app goes on', async () => {

@@ -123,7 +123,7 @@ function create({ cfg, store, agent, outbox, dataDir, workspace, pauser = null, 
     }
   }
 
-  return { handle };
+  return { handle, handledIds: () => handled.slice() };
 }
 
 module.exports = { create };

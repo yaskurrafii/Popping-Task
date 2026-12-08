@@ -2,8 +2,8 @@
 // Applies hub commands to local tasks. Delivery is at-least-once, so every handler is idempotent:
 // a command id seen before is skipped (data/handled.json keeps the last 500 ids), and repeats
 // that arrive with a new id (a second tab, a re-dispatch) are no-ops when already applied.
-const fs = require('fs');
 const path = require('path');
+const files = require('./files');
 const folders = require('./folders');
 const { validKey, badKeyMessage } = require('./agent');
 
@@ -12,16 +12,16 @@ const KEEP_HANDLED = 500;
 function create({ cfg, store, agent, outbox, dataDir, workspace, pauser = null }) {
   const file = path.join(dataDir, 'handled.json');
   let handled = [];
-  try { handled = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { /* first run */ }
+  try { handled = files.readJson(file); } catch (e) {
+    if (e.code) throw e; // locked or unreadable: commands would be handled twice
+  }
   if (!Array.isArray(handled)) handled = [];
+  const out = outbox.files.open(file); // after the task the command changed
 
   function remember(id) {
     handled.push(id);
     if (handled.length > KEEP_HANDLED) handled.splice(0, handled.length - KEEP_HANDLED);
-    fs.mkdirSync(dataDir, { recursive: true });
-    const tmp = file + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(handled));
-    fs.renameSync(tmp, file);
+    out.write(JSON.stringify(handled));
   }
 
   // The local record of the command's task. A task this runner has never run (one migrated from the

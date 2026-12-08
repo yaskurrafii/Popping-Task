@@ -8,11 +8,12 @@ const net = require('net');
 const os = require('os');
 const path = require('path');
 const { execFileSync, spawn } = require('child_process');
-const { startHub } = require('./helpers');
+const { startHub, holdFile } = require('./helpers');
 const scheduler = require('../server/scheduler');
 const config = require('../runner/config');
 const folders = require('../runner/folders');
 const runnerLib = require('../runner/index');
+const lock = require('../runner/lock');
 const device = require('../runner/device');
 
 const ROOT = path.join(__dirname, '..');
@@ -34,7 +35,7 @@ beforeEach(async () => {
 afterEach(async () => {
   while (cleanup.length) await cleanup.pop()();
   await hub.close();
-  delete process.env.FAKE_CLAUDE_SCRIPT;
+  for (const k of ['FAKE_CLAUDE_SCRIPT', 'FAKE_CLAUDE_ARGV_LOG', 'GITHUB_TOKEN']) delete process.env[k];
   fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 });
 });
 
@@ -45,6 +46,8 @@ async function until(fn, ms = 15000) {
   }
   throw new Error('timed out waiting for condition');
 }
+
+const WINDOWS = { skip: process.platform !== 'win32' && 'needs Windows file locks' };
 
 async function start(opts) {
   const app = await device.start({ dir, webDir: path.join(ROOT, 'web'), port: 0, pollWait: 1, backoff: [10, 20], log() {}, error() {}, ...opts });
@@ -92,7 +95,7 @@ function spyRunners(t, before = () => {}) {
   const real = runnerLib.startRunner;
   const started = [];
   t.mock.method(runnerLib, 'startRunner', async (opts) => {
-    const entry = { onRemoved: opts.onRemoved, stops: 0 };
+    const entry = { refused: () => (opts.onRefused || opts.onRemoved)(), stops: 0 };
     started.push(entry);
     await before(started.length);
     const r = await real(opts);
@@ -240,17 +243,17 @@ test('the runner and the page notice the removal together: one change to setup, 
   const app = await start();
   await pairOk(app);
   await until(online);
-  const save = t.mock.method(config, 'save');
+  const rename = t.mock.method(fs, 'renameSync');
   await removeOnHub(saved().deviceId);
-  await Promise.all([call(app, '/api/state'), call(app, '/api/state'), started[0].onRemoved()]);
+  await Promise.all([call(app, '/api/state'), call(app, '/api/state'), started[0].refused()]);
   await until(() => app.state() === 'setup' && !fs.existsSync(lockFile()));
-  await started[0].onRemoved();
-  assert.strictEqual(save.mock.callCount(), 1);
+  started[0].refused();
+  assert.strictEqual(rename.mock.calls.filter((c) => c.arguments[1] === path.join(dir, 'config.json')).length, 1);
   assert.strictEqual(started[0].stops, 1);
 
   await pairOk(app);
   const { token } = saved();
-  await started[0].onRemoved(); // the old runner's signal arrives now
+  started[0].refused(); // the old runner's signal arrives now
   await new Promise((r) => setTimeout(r, 50));
   assert.strictEqual(app.state(), 'running');
   assert.strictEqual(saved().token, token);
@@ -324,12 +327,16 @@ test('stopping while the runner is starting leaves no runner and keeps the pairi
 
 test('a config that cannot be saved: the page gets the error, state stays setup, and trying again gives the same device', async (t) => {
   const app = await start();
-  const save = t.mock.method(config, 'save', () => { throw new Error('disk full'); });
+  const real = fs.renameSync;
+  const rename = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (path.basename(to) === 'config.json') throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+    return real(from, to);
+  });
   const res = await pair(app);
-  assert.deepStrictEqual([res.status, res.json], [400, { error: 'disk full' }]);
+  assert.deepStrictEqual([res.status, res.json], [400, { error: 'Could not save config.json: disk full' }]);
   await assertSetup(app);
   assert.strictEqual(fs.existsSync(lockFile()), false);
-  save.mock.restore();
+  rename.mock.restore();
   await pairOk(app);
   assert.strictEqual(app.state(), 'running');
   assert.strictEqual((await hubDevices()).length, 1);
@@ -337,14 +344,14 @@ test('a config that cannot be saved: the page gets the error, state stays setup,
 
 test('a runner that cannot start: the page gets the error, state stays setup without a token, and trying again works', async () => {
   const app = await start();
-  fs.mkdirSync(path.dirname(lockFile()), { recursive: true });
-  fs.writeFileSync(lockFile(), String(process.pid));
+  const unlock = await lock.take(path.join(dir, 'data'));
+  cleanup.push(unlock);
   const res = await pair(app);
   assert.strictEqual(res.status, 400);
   assert.match(res.json.error, /^Another Taskpilot runner is already running on this device/);
   await assertSetup(app);
   assert.strictEqual(saved().token, '');
-  fs.unlinkSync(lockFile());
+  await unlock();
   await pairOk(app);
   assert.strictEqual(app.state(), 'running');
   assert.strictEqual((await hubDevices()).length, 1);
@@ -368,7 +375,7 @@ function fakeClaude(steps) {
 }
 
 // Connect the repo, make a board and send a task, all on the local page. Returns the hub's task.
-async function sendTask(app, repo) {
+async function sendTask(app, repo, title = 'Say hi') {
   const post = async (p, body) => {
     const res = await call(app, p, { method: 'POST', body });
     assert.strictEqual(res.status, 200, JSON.stringify(res.json));
@@ -376,7 +383,7 @@ async function sendTask(app, repo) {
   };
   const { folder } = await post('/api/folders', { input: repo });
   const { board } = await post('/api/boards', { name: 'Work', folderIds: [folder.id] });
-  const { task } = await post('/api/tasks', { boardId: board.id, title: 'Say hi' });
+  const { task } = await post('/api/tasks', { boardId: board.id, title });
   scheduler.tick();
   return hub.store.task(task.id);
 }
@@ -435,8 +442,7 @@ test('a second start on the same port fails with the message and starts no runne
 
 test('a saved pairing whose runner cannot start: start fails, frees the port and keeps the pairing', async () => {
   config.save(dir, Object.assign(saved(), { hubUrl: hub.url, token: 'tok' }));
-  fs.mkdirSync(path.dirname(lockFile()), { recursive: true });
-  fs.writeFileSync(lockFile(), String(process.pid));
+  cleanup.push(await lock.take(path.join(dir, 'data')));
   const port = await freePort();
   await assert.rejects(start({ port }), /Another Taskpilot runner is already running/);
   assert.strictEqual(saved().token, 'tok');
@@ -504,4 +510,339 @@ test('node runner/index.js --pair asks in the terminal, but not while a copy wai
   const asking = run(root, ['--pair']);
   await until(() => asking.out.includes('Hub URL') || asking.code !== null);
   assert.match(asking.out, /Hub URL/);
+});
+
+// ---------- the old runner's work ends before a new runner starts ----------
+
+const RESULT = { line: { type: 'result', subtype: 'success', is_error: false, result: 'Done', total_cost_usd: 0, session_id: 's-1' } };
+const localTasks = () => JSON.parse(fs.readFileSync(path.join(dir, 'data', 'tasks.json'), 'utf8')).tasks;
+const texts = (t) => t.log.map((e) => e.text);
+
+// A repo whose origin looks like GitHub; pushes go to a local bare repo. `hook` is slow: it writes a
+// line to hook.log when it starts and, 13 s later (more than the old 10 s limit), when it ends.
+function repoWithSlowHook(hook) {
+  const { repo, git } = makeRepo();
+  const bare = path.join(base, 'remote.git');
+  git('init', '-q', '--bare', bare);
+  git('remote', 'add', 'origin', 'https://github.com/acme/app.git');
+  git('config', 'url.' + bare.split(path.sep).join('/') + '.pushInsteadOf', 'https://github.com/acme/app.git');
+  const log = path.join(base, 'hook.log');
+  const file = path.join(repo, '.git', 'hooks', hook);
+  fs.writeFileSync(file, '#!/bin/sh\nlog="' + log.split(path.sep).join('/') + '"\necho start >> "$log"\nsleep 13\necho end >> "$log"\n', { mode: 0o755 });
+  return {
+    repo, git, log,
+    hookStarted: () => fs.existsSync(log),
+    removeHook: () => fs.rmSync(file),
+    pushed: () => execFileSync('git', ['for-each-ref', '--format=%(refname:short)'], { cwd: bare, windowsHide: true }).toString().trim()
+  };
+}
+
+test('removed during a slow commit: the commit and the push stop, a new pairing does not mix with it, Retry continues it', async () => {
+  const r = repoWithSlowHook('pre-commit');
+  fakeClaude([{ write: { file: 'hello.txt', text: 'hi' } }, RESULT, { exit: 0 }]);
+  process.env.FAKE_CLAUDE_ARGV_LOG = path.join(base, 'argv.log');
+  const app = await start();
+  await pairOk(app);
+  await until(online);
+  const one = await sendTask(app, r.repo);
+  await until(r.hookStarted);
+  const { deviceId } = saved();
+  await removeOnHub(deviceId);
+  await until(() => app.state() === 'setup');
+  await pairOk(app);
+  r.removeHook();
+  await until(online);
+  fakeClaude([{ sleep: 60000 }]);
+  const two = await sendTask(app, r.repo, 'Second');
+  await until(() => localTasks().some((t) => t.id === two.id && t.sessionId));
+  await new Promise((done) => setTimeout(done, 15000)); // the hook would have ended by now
+
+  assert.strictEqual(fs.readFileSync(r.log, 'utf8').trim(), 'start');
+  assert.strictEqual(r.pushed(), '');
+  assert.deepStrictEqual(localTasks().map((t) => [t.key, t.status, t.error]), [['T-1', 'failed', 'Device removed'], ['T-2', 'doing', null]]);
+  assert.deepStrictEqual([one.status, one.error, two.status], ['failed', 'Device removed', 'doing']);
+  assert.ok(!texts(one).some((x) => /^(Committed|Pushed|Opened|Branch is)/.test(x)), texts(one).join(' | '));
+  const outbox = JSON.parse(fs.readFileSync(path.join(dir, 'data', 'outbox.json'), 'utf8'));
+  assert.deepStrictEqual(outbox.events, []);
+  assert.strictEqual(hub.store.db.devices[0].lastSeq, outbox.nextSeq - 1);
+
+  fakeClaude([RESULT, { exit: 0 }]);
+  assert.strictEqual((await call(app, '/api/tasks/' + one.id + '/retry', { method: 'POST', body: {} })).status, 200);
+  await until(() => one.status === 'review');
+  const last = JSON.parse(fs.readFileSync(process.env.FAKE_CLAUDE_ARGV_LOG, 'utf8').trim().split('\n').pop());
+  assert.strictEqual(last[last.indexOf('--resume') + 1], 's-1');
+  assert.strictEqual(r.pushed(), 'taskpilot/t-1-say-hi');
+});
+
+for (const hook of ['pre-commit', 'post-commit']) {
+  test('stopped during a slow ' + hook + ' hook: it stops soon, and a plain restart finishes the job without the agent', async () => {
+    const r = repoWithSlowHook(hook);
+    fakeClaude([{ write: { file: 'hello.txt', text: 'hi' } }, RESULT, { exit: 0 }]);
+    let app = await start();
+    await pairOk(app);
+    await until(online);
+    const task = await sendTask(app, r.repo);
+    await until(r.hookStarted);
+    const from = Date.now();
+    await app.stop();
+    assert.ok(Date.now() - from < 8000, 'took ' + (Date.now() - from) + ' ms');
+    assert.deepStrictEqual(localTasks().map((t) => [t.status, t.finishing]), [['doing', true]]);
+    assert.strictEqual(r.pushed(), '');
+
+    r.removeHook();
+    fakeClaude([{ fail: 'the agent must not run again' }]);
+    app = await start();
+    await until(() => task.status === 'review' || task.status === 'failed');
+    assert.strictEqual(task.status, 'review', task.error);
+    assert.strictEqual(r.pushed(), 'taskpilot/t-1-say-hi');
+    assert.strictEqual(r.git('show', 'taskpilot/t-1-say-hi:hello.txt'), 'hi');
+    assert.strictEqual(r.git('rev-list', '--count', 'main..taskpilot/t-1-say-hi'), '1');
+  });
+}
+
+test('stopped while a pull request is being opened: the request is aborted and no link is recorded', async (t) => {
+  const r = repoWithSlowHook('unused');
+  fakeClaude([{ write: { file: 'hello.txt', text: 'hi' } }, RESULT, { exit: 0 }]);
+  process.env.GITHUB_TOKEN = 'test-token';
+  const calls = [];
+  const realFetch = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', (url, opts) => {
+    if (!String(url).startsWith('https://api.github.com')) return realFetch(url, opts);
+    calls.push(String(url));
+    return new Promise((resolve, reject) => { if (opts.signal) opts.signal.addEventListener('abort', () => reject(opts.signal.reason)); });
+  });
+  const app = await start();
+  await pairOk(app);
+  await until(online);
+  await sendTask(app, r.repo);
+  await until(() => calls.length === 1);
+  const from = Date.now();
+  await app.stop();
+  assert.ok(Date.now() - from < 5000);
+  assert.deepStrictEqual(localTasks().map((x) => [x.status, x.finishing, x.worktrees[0].pushed, x.worktrees[0].prNumber]), [['doing', true, true, undefined]]);
+});
+
+test('the token is cleared as soon as the runner is refused, also when its agents stop slowly', async (t) => {
+  const started = spyRunners(t);
+  const app = await start();
+  await pairOk(app);
+  await until(online);
+  const slow = gate();
+  cleanup.push(slow.open);
+  const { agent } = started[0].runner;
+  const shutdown = agent.shutdown;
+  agent.shutdown = async () => { await slow.promise; return shutdown(); };
+  await removeOnHub(saved().deviceId);
+  await until(() => !saved().token, 3000);
+  await assertSetup(app);
+});
+
+// ---------- removing a device stops its work ----------
+
+// Local tasks as a runner left them when it was cut off.
+function seedTasks() {
+  const { repo } = makeRepo();
+  const task = (n, extra) => ({ id: 't_' + n, key: 'T-' + n, title: 'Job', details: '', branch: null, worktrees: [], folderIds: ['f_1'], sessionId: 's-old', ...extra });
+  fs.mkdirSync(path.join(dir, 'data'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'data', 'folders.json'), JSON.stringify([{ id: 'f_1', name: 'app', path: repo }]));
+  const tasks = [
+    task(1, { status: 'doing' }), task(2, { status: 'paused', pause: { kind: 'network', until: null, note: 'Reconnecting' } }),
+    task(3, { status: 'doing', finishing: true }), task(4, { status: 'review' }), task(5, { status: 'failed', error: 'Other' })
+  ];
+  fs.writeFileSync(path.join(dir, 'data', 'tasks.json'), JSON.stringify({ tasks, deleted: [] }));
+}
+const outcome = () => localTasks().map((t) => [t.key, t.status, t.error || null, !!t.finishing]);
+
+test('a new pairing fails unfinished tasks with "Device removed", also when the app died right after the removal', async () => {
+  let app = await start();
+  await pairOk(app);
+  await until(online);
+  await app.stop();
+  seedTasks();
+  config.save(dir, Object.assign(saved(), { token: '' })); // all that the removal got done
+  fakeClaude([{ fail: 'nothing may be resumed' }]);
+  process.env.FAKE_CLAUDE_ARGV_LOG = path.join(base, 'argv.log');
+
+  app = await start();
+  assert.strictEqual(localTasks()[0].status, 'doing');
+  await pairOk(app);
+  const failed = [['T-1', 'failed', 'Device removed', false], ['T-2', 'failed', 'Device removed', false], ['T-3', 'failed', 'Device removed', false], ['T-4', 'review', null, false], ['T-5', 'failed', 'Other', false]];
+  assert.deepStrictEqual(outcome(), failed);
+  assert.strictEqual(localTasks()[0].sessionId, 's-old');
+  assert.ok(!fs.readFileSync(process.env.FAKE_CLAUDE_ARGV_LOG, 'utf8').includes('--resume'));
+  await app.stop();
+  await start(); // the same pairing again
+  assert.deepStrictEqual(outcome(), failed);
+});
+
+test('a plain restart does not fail unfinished tasks as removed', async () => {
+  let app = await start();
+  await pairOk(app);
+  await app.stop();
+  seedTasks();
+  app = await start();
+  assert.ok(!outcome().some((t) => t[2] === 'Device removed'), JSON.stringify(outcome()));
+  assert.strictEqual(localTasks()[1].status, 'paused');
+});
+
+// ---------- files locked by another program ----------
+
+test('a locked outbox.json does not end the app; no event is sent before it is on disk, and none is lost', WINDOWS, async (t) => {
+  const started = spyRunners(t);
+  const errors = [];
+  const app = await start({ error: (...a) => errors.push(a.join(' ')) });
+  await pairOk(app);
+  await until(online);
+  const { repo } = makeRepo();
+  fakeClaude([{ write: { file: 'hello.txt', text: 'hi' } }, RESULT, { exit: 0 }]);
+  const task = await sendTask(app, repo);
+  await until(() => task.status === 'review');
+  const { store, client } = started[0].runner;
+  const local = store.task(task.id);
+  await client.flush();
+
+  const release = await holdFile(path.join(dir, 'data', 'outbox.json'));
+  cleanup.push(release);
+  const before = fs.readFileSync(path.join(dir, 'data', 'outbox.json'), 'utf8');
+  const from = performance.now();
+  for (let i = 1; i <= 20; i++) store.log(local, 'Note', 'locked ' + i);
+  assert.ok(performance.now() - from < 500, 'logging does not wait for the file');
+  // a command is handled meanwhile, and acked only when its result is on disk
+  assert.strictEqual((await call(app, '/api/tasks/' + task.id + '/approve', { method: 'POST', body: {} })).status, 200);
+  await until(() => local.status === 'done');
+  await until(() => errors.some((e) => /could not write outbox.json/.test(e)));
+  assert.strictEqual(app.state(), 'running');
+  assert.ok(!texts(task).some((x) => /^locked/.test(x)));
+  assert.strictEqual(hub.store.db.commands[saved().deviceId].length, 1);
+  assert.strictEqual(fs.readFileSync(path.join(dir, 'data', 'outbox.json'), 'utf8'), before);
+  assert.notStrictEqual(localTasks()[0].status, 'done', 'tasks.json does not get ahead of the outbox');
+
+  await release();
+  await until(() => task.status === 'done');
+  assert.deepStrictEqual(texts(task).filter((x) => /^locked/.test(x)), Array.from({ length: 20 }, (_, i) => 'locked ' + (i + 1)));
+  await until(() => !hub.store.db.commands[saved().deviceId].length);
+  assert.strictEqual(localTasks()[0].status, 'done');
+});
+
+for (const name of ['outbox.json', 'tasks.json']) {
+  test('a ' + name + ' that cannot be read at log-on: the app stays up, starts the runner later and keeps the data', WINDOWS, async () => {
+    let app = await start();
+    await pairOk(app);
+    await app.stop();
+    seedTasks();
+    const file = path.join(dir, 'data', 'outbox.json');
+    const outbox = JSON.parse(fs.readFileSync(file, 'utf8'));
+    outbox.events = [{ type: 'device.status', maxConcurrent: 7, seq: outbox.nextSeq++ }];
+    fs.writeFileSync(file, JSON.stringify(outbox));
+    const release = await holdFile(path.join(dir, 'data', name), 'None');
+    cleanup.push(release);
+    app = await start();
+    assert.strictEqual(app.state(), 'setup');
+    assert.strictEqual((await call(app, '/local/status')).json.paired, true);
+    let seen = 0;
+    const bus = () => { if (hub.store.db.devices[0].maxConcurrent === 7) seen++; };
+    hub.store.bus.on('change', bus);
+    cleanup.push(() => hub.store.bus.off('change', bus));
+    await release();
+    await until(() => app.state() === 'running');
+    await until(() => seen);
+    assert.strictEqual(localTasks().length, 5);
+  });
+}
+
+test('a config.json that is locked at the start is waited for, not replaced by defaults', WINDOWS, async () => {
+  let app = await start();
+  await pairOk(app);
+  const before = saved();
+  await app.stop();
+  const release = await holdFile(path.join(dir, 'config.json'), 'None');
+  cleanup.push(release);
+  const starting = start();
+  await new Promise((r) => setTimeout(r, 300));
+  await release();
+  app = await starting;
+  assert.strictEqual(app.state(), 'running');
+  assert.deepStrictEqual(saved(), before);
+});
+
+test('a damaged config.json is kept once as a copy, and the setup page says so until the device is paired', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const damaged = '{"token": "abc", "allowedRoots": [';
+  fs.writeFileSync(path.join(dir, 'config.json'), damaged);
+  let app = await start();
+  await app.stop();
+  app = await start();
+  const copies = fs.readdirSync(dir).filter((f) => /^config\.json\.corrupt-\d+$/.test(f));
+  assert.strictEqual(copies.length, 1);
+  assert.strictEqual(fs.readFileSync(path.join(dir, copies[0]), 'utf8'), damaged);
+  const problem = 'config.json is damaged, so this device must be set up again. The old file was kept as ' + copies[0] + '.';
+  assert.strictEqual((await call(app, '/local/status')).json.problem, problem);
+  t.mock.method(runnerLib, 'startRunner', async () => ({ stop: async () => {} })); // the defaults name the real claude
+  await pairOk(app);
+  assert.strictEqual((await call(app, '/local/status')).json.problem, undefined);
+  assert.strictEqual(saved().problem, undefined);
+});
+
+// ---------- one runner per data folder ----------
+
+test('a stale lock file that names a live process of something else does not block the start', WINDOWS, async () => {
+  const app = await start();
+  fs.mkdirSync(path.join(dir, 'data'), { recursive: true });
+  fs.writeFileSync(lockFile(), String(process.ppid));
+  await pairOk(app);
+  assert.strictEqual(app.state(), 'running');
+  assert.strictEqual(fs.readFileSync(lockFile(), 'utf8'), String(process.pid));
+});
+
+test('a second real process on the same data folder is refused with the pid of the first; a killed one leaves no lock', async () => {
+  const script = "require(process.argv[1]).startRunner({ dir: process.argv[2], cfg: { hubUrl: 'http://127.0.0.1:1', token: 'x' }, log() {}, error() {} })" +
+    ".then(() => console.log('started'), (e) => { console.log(e.message); process.exit(3); })";
+  const runIt = (folder) => {
+    const child = spawn(process.execPath, ['-e', script, path.join(ROOT, 'runner', 'index.js'), folder], { windowsHide: true, stdio: ['ignore', 'pipe', 'inherit'] });
+    const p = { child, out: '', exited: new Promise((r) => child.on('close', r)) };
+    child.stdout.on('data', (d) => { p.out += d; });
+    cleanup.push(async () => { child.kill('SIGKILL'); await p.exited; });
+    return p;
+  };
+  const first = runIt(dir);
+  await until(() => first.out.includes('started'));
+  const second = runIt(process.platform === 'win32' ? dir.toUpperCase() : dir);
+  assert.strictEqual(await second.exited, 3);
+  assert.strictEqual(second.out.trim(), 'Another Taskpilot runner is already running on this device (pid ' + first.child.pid + ').');
+  first.child.kill('SIGKILL');
+  await first.exited;
+  const third = runIt(dir);
+  await until(() => third.out.includes('started'));
+});
+
+test('SIGINT while the runner is still starting stops cleanly', async () => {
+  const port = await freePort();
+  const root = install(port);
+  const slow = path.join(base, 'slow-claude.js');
+  fs.writeFileSync(slow, "setTimeout(() => console.log('{\"loggedIn\": true}'), 2000);");
+  config.save(dir, Object.assign(saved(), { hubUrl: hub.url, token: 'tok', claude: { bin: process.execPath, prefixArgs: [slow] } }));
+  const p = run(root);
+  await until(() => fs.existsSync(lockFile()));
+  p.child.send('stop');
+  assert.strictEqual(await p.exited, 0, p.out);
+  assert.match(p.out, /Stopping\.\.\./);
+  assert.doesNotMatch(p.out, /Taskpilot is running at/);
+  assert.strictEqual(fs.existsSync(lockFile()), false);
+  assert.strictEqual(saved().token, 'tok');
+});
+
+test('a runner that cannot start at log-on for another reason is tried again, and the page stays up', async (t) => {
+  let app = await start();
+  await pairOk(app);
+  await app.stop();
+  const real = runnerLib.startRunner;
+  let calls = 0;
+  t.mock.method(runnerLib, 'startRunner', async (opts) => {
+    if (++calls === 1) throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+    return real(opts);
+  });
+  app = await start();
+  assert.strictEqual(app.state(), 'setup');
+  await until(() => app.state() === 'running');
+  assert.strictEqual(calls, 2);
 });

@@ -10,9 +10,10 @@ function token() {
   return String(cfg.githubToken || process.env.GITHUB_TOKEN || '').trim();
 }
 
-async function call(method, url, body) {
+async function call(method, url, body, signal) {
   const res = await fetch('https://api.github.com' + url, {
     method,
+    signal,
     headers: {
       Authorization: 'Bearer ' + token(),
       Accept: 'application/vnd.github+json',
@@ -32,15 +33,15 @@ async function call(method, url, body) {
   return data;
 }
 
-async function createPR(slug, head, base, title, body) {
+async function createPR(slug, head, base, title, body, signal) {
   try {
-    const pr = await call('POST', '/repos/' + slug + '/pulls', { title, head, base, body });
+    const pr = await call('POST', '/repos/' + slug + '/pulls', { title, head, base, body }, signal);
     return { number: pr.number, url: pr.html_url };
   } catch (e) {
     // A PR for this branch may already exist (e.g. after "ask for changes").
     if (/already exists/i.test(e.message)) {
       const owner = slug.split('/')[0];
-      const list = await call('GET', '/repos/' + slug + '/pulls?state=open&head=' + encodeURIComponent(owner + ':' + head));
+      const list = await call('GET', '/repos/' + slug + '/pulls?state=open&head=' + encodeURIComponent(owner + ':' + head), undefined, signal);
       if (list && list[0]) return { number: list[0].number, url: list[0].html_url };
     }
     throw e;
@@ -48,8 +49,8 @@ async function createPR(slug, head, base, title, body) {
 }
 
 // {number, url, head: {ref, repo}, base: {ref}} where head.repo is "owner/repo" (or '' if the fork is gone).
-async function getPR(slug, number) {
-  const pr = await call('GET', '/repos/' + slug + '/pulls/' + Number(number));
+async function getPR(slug, number, signal) {
+  const pr = await call('GET', '/repos/' + slug + '/pulls/' + Number(number), undefined, signal);
   return {
     number: pr.number, url: pr.html_url,
     head: { ref: pr.head && pr.head.ref, repo: (pr.head && pr.head.repo && pr.head.repo.full_name) || '' },

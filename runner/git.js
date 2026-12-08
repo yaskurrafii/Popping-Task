@@ -3,10 +3,15 @@
 const { execFile } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const { marked, killTree } = require('./proc');
 
-function git(args, cwd, opts) {
+// opts.signal: when aborted, git and its hooks are killed. The promise settles when they are gone.
+function git(args, cwd, { signal, ...opts } = {}) {
   return new Promise((resolve, reject) => {
-    execFile('git', args, Object.assign({ cwd, windowsHide: true, maxBuffer: 20 * 1024 * 1024 }, opts || {}), (err, stdout, stderr) => {
+    if (signal && signal.aborted) return reject(new Error('git ' + args[0] + ' was stopped'));
+    const { env, mark } = marked();
+    const child = execFile('git', args, Object.assign({ cwd, env, windowsHide: true, maxBuffer: 20 * 1024 * 1024 }, opts), (err, stdout, stderr) => {
+      if (signal) signal.removeEventListener('abort', kill);
       if (err) {
         const msg = (stderr || err.message || '').toString().trim().split('\n').slice(-3).join(' ');
         const e = new Error(msg || 'git ' + args[0] + ' failed');
@@ -15,6 +20,8 @@ function git(args, cwd, opts) {
       }
       resolve(stdout.toString().trim());
     });
+    const kill = () => killTree(child, mark);
+    if (signal) signal.addEventListener('abort', kill);
   });
 }
 
@@ -67,18 +74,27 @@ async function removeWorktree(repoRoot, wtPath) {
 }
 
 // Commit everything in the worktree. Returns null when there is nothing to commit.
-async function commitAll(wt, message) {
-  await git(['add', '-A'], wt);
-  const status = await git(['status', '--porcelain'], wt);
+async function commitAll(wt, message, signal) {
+  await git(['add', '-A'], wt, { signal });
+  const status = await git(['status', '--porcelain'], wt, { signal });
   if (!status) return null;
-  await git(['commit', '-m', message], wt);
+  await git(['commit', '-m', message], wt, { signal });
   const sha = await git(['rev-parse', '--short', 'HEAD'], wt);
   const stat = await git(['diff', '--shortstat', 'HEAD~1', 'HEAD'], wt).catch(() => '');
   return { sha, stat };
 }
 
-function push(wt, branch) {
-  return git(['push', '-u', 'origin', branch], wt, { timeout: 5 * 60 * 1000 });
+function push(wt, branch, signal) {
+  return git(['push', '-u', 'origin', branch], wt, { timeout: 5 * 60 * 1000, signal });
 }
 
-module.exports = { git, isUrl, parseSlug, inspect, clone, addWorktree, removeWorktree, commitAll, push };
+// Remove the lock files a killed git left in a worktree that nothing else uses.
+async function clearLocks(wt, branch) {
+  const own = path.resolve(wt, await git(['rev-parse', '--git-dir'], wt));
+  const common = path.resolve(wt, await git(['rev-parse', '--git-common-dir'], wt));
+  for (const f of [path.join(own, 'index.lock'), path.join(own, 'HEAD.lock'), path.join(common, 'refs', 'heads', branch + '.lock')]) {
+    fs.rmSync(f, { force: true });
+  }
+}
+
+module.exports = { git, isUrl, parseSlug, inspect, clone, addWorktree, removeWorktree, commitAll, push, clearLocks };

@@ -396,3 +396,33 @@ test('the runner keeps only a known model and its own (or a well-formed) session
   store.upsert({ id: 't_1', key: 'T-1', title: 'x', model: 'haiku', sessionId: 'bbbbbbbb-2222' });
   assert.strictEqual(t.sessionId, 'aaaaaaaa-1111', 'the runner\'s own session id wins');
 });
+
+test('a 401 that is not the hub\'s own (a proxy in front) is an unreachable hub, not a removed device', async () => {
+  let proxy = true;
+  const server = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(401, { 'Content-Type': proxy ? 'text/html' : 'application/json' });
+    res.end(proxy ? '<h1>Log in</h1>' : '{"error":"Unknown or removed device"}');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const calls = [];
+  const logs = [];
+  const client = hubclient.create({
+    cfg: { hubUrl: 'http://127.0.0.1:' + server.address().port, token: 'x' },
+    outbox: outboxLib.create(path.join(tmp('tp-ob-'), 'outbox.json')),
+    onCommand() {}, onRefused: () => calls.push('refused'), onRemoved: () => calls.push('removed'),
+    pollWait: 1, backoff: FAST, log: (m) => logs.push(m), error() {}
+  });
+  client.start();
+  try {
+    await until(() => logs.some((m) => m.includes('Hub answered 401')));
+    await new Promise((r) => setTimeout(r, 100));
+    assert.deepStrictEqual(calls, []);
+    proxy = false;
+    await until(() => calls.length === 2);
+    assert.deepStrictEqual(calls, ['refused', 'removed']);
+  } finally {
+    await client.stop();
+    await new Promise((r) => { server.close(r); server.closeAllConnections(); });
+  }
+});

@@ -2,11 +2,12 @@
 // Taskpilot runner: connects out to the hub, receives commands, runs agents and reports events.
 // Started directly it runs the device app (device.js): the runner plus the local page.
 // Usage: node runner/index.js [--pair]   (--pair: pair in the terminal with a code from the hub)
-const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const readline = require('readline');
 const config = require('./config');
+const files = require('./files');
+const lock = require('./lock');
 const outboxLib = require('./outbox');
 const hubclient = require('./hubclient');
 const localstore = require('./localstore');
@@ -14,6 +15,7 @@ const agentLib = require('./agent');
 const askserver = require('./askserver');
 const commandsLib = require('./commands');
 const recovery = require('./recovery');
+const pairing = require('./pairing');
 
 const DIR = __dirname;
 
@@ -37,42 +39,11 @@ async function pairInteractively(cfg) {
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(body.error || 'The hub answered ' + res.status);
     Object.assign(cfg, { hubUrl, deviceName: name, token: body.token, deviceId: body.deviceId });
-    config.save(DIR, cfg);
+    await files.retryLocked(() => config.save(DIR, cfg));
     console.log('Paired as "' + name + '".');
   } finally {
     rl.close();
   }
-}
-
-// Only one runner may use a data folder: two would run the same tasks twice and fight over the
-// outbox. data/runner.lock holds the owner's pid; a lock whose process is gone is taken over.
-function pidAlive(pid) {
-  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
-}
-
-function lock(dataDir) {
-  const file = path.join(dataDir, 'runner.lock');
-  fs.mkdirSync(dataDir, { recursive: true });
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const fd = fs.openSync(file, 'wx');
-      fs.writeSync(fd, String(process.pid));
-      fs.closeSync(fd);
-      let held = true;
-      return () => {
-        if (!held) return;
-        held = false;
-        try { fs.unlinkSync(file); } catch (e) { /* already gone */ }
-      };
-    } catch (e) {
-      if (e.code !== 'EEXIST') throw e;
-      let pid = NaN;
-      try { pid = parseInt(fs.readFileSync(file, 'utf8'), 10); } catch (err) { /* removed meanwhile */ }
-      if (pid > 0 && pidAlive(pid)) throw new Error('Another Taskpilot runner is already running on this device (pid ' + pid + ').');
-      try { fs.unlinkSync(file); } catch (err) { /* removed meanwhile */ }
-    }
-  }
-  throw new Error('Could not take the runner lock at ' + file);
 }
 
 // Wire the runner together. `dir` holds data/ (tasks, outbox, handled ids), workspace/ (cloned
@@ -82,27 +53,35 @@ function lock(dataDir) {
 async function startRunner({ cfg, dir = DIR, onRemoved, clock, netCheck, legacyWorktrees, ...clientOpts }) {
   const dataDir = path.join(dir, 'data');
   const workspace = path.join(dir, 'workspace');
-  const unlock = lock(dataDir);
+  const unlock = await lock.take(dataDir);
   let asks = null;
   let pauser = null;
-  let store, agent;
+  let outbox, store, agent;
   try {
-    const outbox = outboxLib.create(path.join(dataDir, 'outbox.json'));
+    outbox = outboxLib.create(path.join(dataDir, 'outbox.json'), { error: clientOpts.error });
     store = localstore.create(dataDir, outbox);
     agent = agentLib.create(Object.assign({ cfg, store, tpDir: path.join(dir, '.taskpilot'), workspace, clock }, legacyWorktrees ? { legacyWorktrees } : {}));
     pauser = recovery.createPauser({ store, agent, cfg, outbox, clock, netCheck });
     agent.setPauser(pauser);
     asks = await askserver.start(agent);
     agent.setAskServer(asks);
+    pairing.check({ dataDir, token: cfg.token, store, agent, group: outbox.files });
     await recovery.recover({ store, agent, cfg, outbox, pauser, error: clientOpts.error });
     return wire({ cfg, dataDir, workspace, outbox, store, agent, pauser, asks, onRemoved, clientOpts, unlock });
   } catch (e) {
     if (pauser) pauser.stop();
     if (agent) await agent.shutdown().catch(() => {});
     if (asks) await asks.close().catch(() => {});
-    unlock();
+    if (outbox) await closeFiles(outbox);
+    await unlock();
     throw e;
   }
+}
+
+// Everything on disk, and nothing written after that: the next runner reads these files.
+async function closeFiles(outbox) {
+  await outbox.files.saved();
+  outbox.files.close();
 }
 
 function wire({ cfg, dataDir, workspace, outbox, store, agent, pauser, asks, onRemoved, clientOpts, unlock }) {
@@ -113,52 +92,60 @@ function wire({ cfg, dataDir, workspace, outbox, store, agent, pauser, asks, onR
     onCommand: (cmd) => commands.handle(cmd),
     // Removed on the hub: stop the agents but keep their worktrees (hubclient prints the message).
     onRemoved: async () => {
-      try {
-        pauser.stop();
-        await agent.shutdown();
-        await asks.close();
-      } finally {
-        unlock();
-        if (onRemoved) onRemoved();
-      }
+      try { await stop(); } finally { if (onRemoved) onRemoved(); }
     }
   }, clientOpts));
+
+  // Resolves when all work has really ended; a command in progress (a clone) can take minutes.
+  let stopping = null;
+  function stop() {
+    if (!stopping) stopping = stopAll();
+    return stopping;
+  }
+  async function stopAll() {
+    try {
+      pauser.stop();
+      await Promise.all([client.stop(), agent.shutdown()]);
+      await asks.close();
+      await closeFiles(outbox);
+    } finally {
+      await unlock();
+    }
+  }
   client.start();
 
   return {
-    cfg, store, agent, commands, client,
-    async stop() {
-      try {
-        pauser.stop();
-        await client.stop();
-        await agent.shutdown();
-        await asks.close();
-      } finally {
-        unlock();
-      }
-    }
+    cfg, store, agent, commands, client, stop
   };
 }
 
 async function main() {
   const device = require('./device'); // here, because device.js needs this file's exports
   // A first config is seeded from the settings the single-process Taskpilot kept in .env.
-  const cfg = config.load(DIR, { envFile: path.join(DIR, '..', '.env') });
+  const cfg = await config.open(DIR, { envFile: path.join(DIR, '..', '.env') });
   if (process.argv.includes('--pair')) {
     // Refuse before pairing when the app is running: a new token would cut off the one it uses.
-    lock(path.join(DIR, 'data'))();
+    const unlock = await lock.take(path.join(DIR, 'data'));
+    await unlock();
     await device.checkPort(cfg.uiPort);
     await pairInteractively(cfg);
   }
 
-  const app = await device.start({ dir: DIR, cfg });
-  console.log('Taskpilot is running at ' + app.url + '. Press Ctrl+C to stop.');
-
-  process.on('SIGINT', async () => {
+  // From before the start: it can take a while, and may already have started agents.
+  const quit = new AbortController();
+  process.on('SIGINT', () => {
+    if (quit.signal.aborted) return;
     console.log('\nStopping...');
+    quit.abort();
+  });
+  const app = await device.start({ dir: DIR, cfg, signal: quit.signal });
+  const exit = async () => {
     await app.stop();
     process.exit(0);
-  });
+  };
+  if (quit.signal.aborted) return exit();
+  quit.signal.addEventListener('abort', exit);
+  console.log('Taskpilot is running at ' + app.url + '. Press Ctrl+C to stop.');
 }
 
 module.exports = { startRunner };

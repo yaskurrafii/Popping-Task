@@ -2,9 +2,9 @@
 // The runner's own task records (data/tasks.json) and known folders (data/folders.json).
 // Changes are mirrored to the hub through the outbox: save() pushes a task.update per changed task
 // with only the RUNNER_TASK_FIELDS that changed; log() pushes task.log.
-const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const files = require('./files');
 const { RUNNER_TASK_FIELDS } = require('../shared/protocol');
 
 const KEEP_DELETED = 500;
@@ -14,17 +14,11 @@ const validSession = (s) => typeof s === 'string' && SESSION_RE.test(s);
 const ADOPT_STATUSES = ['queue', 'doing', 'paused', 'review', 'done', 'failed'];
 
 function readJson(file, fallback) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) {
-    if (e.code !== 'ENOENT') console.error('[runner] could not read ' + path.basename(file) + ', starting empty:', e.message);
+  try { return files.readJson(file) || fallback; } catch (e) {
+    if (e.code) throw e; // locked or unreadable: starting empty would overwrite it
+    console.error('[runner] could not read ' + path.basename(file) + ', starting empty:', e.message);
     return fallback;
   }
-}
-
-function writeJson(file, data) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = file + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
-  fs.renameSync(tmp, file);
 }
 
 const samePath = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
@@ -39,6 +33,10 @@ function create(dir, outbox) {
     deleted: Array.isArray(saved.deleted) ? saved.deleted : [],
     folders: readJson(foldersFile, [])
   };
+  // After the outbox, so tasks.json never holds a change the hub will not be told about.
+  const foldersOut = outbox.files.open(foldersFile);
+  const tasksOut = outbox.files.open(tasksFile);
+  const saveFolders = () => foldersOut.write(JSON.stringify(db.folders, null, 2));
   // What the hub has been told, per task: field -> JSON. Saved tasks were already reported.
   const sent = new Map();
   const snapshot = (t) => {
@@ -63,7 +61,7 @@ function create(dir, outbox) {
       sent.set(t.id, s);
       if (changed) outbox.push({ type: 'task.update', taskId: t.id, patch });
     }
-    writeJson(tasksFile, { tasks: db.tasks, deleted: db.deleted });
+    tasksOut.write(JSON.stringify({ tasks: db.tasks, deleted: db.deleted }, null, 2));
   }
 
   function log(t, kind, text, extra) {
@@ -126,14 +124,14 @@ function create(dir, outbox) {
     let f = db.folders.find((x) => x.id === id) || db.folders.find((x) => samePath(x.path, p));
     if (!f) { f = {}; db.folders.push(f); }
     Object.assign(f, { id, name: name || f.name || path.basename(p), path: p });
-    writeJson(foldersFile, db.folders);
+    saveFolders();
     return f;
   }
 
   function addFolderRecord(info) {
     const f = db.folders.find((x) => samePath(x.path, info.path));
     if (f) Object.assign(f, info); else db.folders.push(Object.assign({}, info));
-    writeJson(foldersFile, db.folders);
+    saveFolders();
   }
 
   function remove(t) {

@@ -2,6 +2,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { spawn } = require('child_process');
 const { createHub } = require('../server/index');
 
 async function startHub(opts = {}) {
@@ -45,4 +46,14 @@ async function startHub(opts = {}) {
   return { url: hub.url, store: hub.store, dataDir, close, fetchJson, login, pairDevice };
 }
 
-module.exports = { startHub };
+// Hold a file open the way another Windows program (OneDrive, a virus scanner) does: it cannot be
+// replaced, and with share 'None' not be read either. Resolves to a function that lets go.
+async function holdFile(file, share = 'Read') {
+  const script = "$f = [IO.File]::Open($env:HOLD_FILE, 'Open', 'Read', '" + share + "'); 'held'; [void][Console]::In.ReadLine(); $f.Close()";
+  const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { env: { ...process.env, HOLD_FILE: file }, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
+  const exited = new Promise((r) => child.on('close', r));
+  await new Promise((resolve, reject) => { child.stdout.once('data', resolve); child.once('close', () => reject(new Error('could not hold ' + file))); });
+  return () => { child.stdin.end('\n'); return exited; };
+}
+
+module.exports = { startHub, holdFile };

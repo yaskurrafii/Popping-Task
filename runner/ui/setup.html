@@ -58,6 +58,7 @@
     if (s.paired) return location.replace('/');
     if (!$('hub-url').value) $('hub-url').value = s.hubUrl;
     if (!$('device-name').value) $('device-name').value = s.deviceName;
+    if (s.problem && $('setup-error').hidden) showError(s.problem);
     if (document.activeElement === document.body) $('hub-password').focus();
   }).catch(() => showError(NO_ANSWER));
 

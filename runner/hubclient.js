@@ -1,6 +1,6 @@
 'use strict';
 // Talks to the hub: long-polls for commands, delivers events from the outbox, and backs off when the hub is unreachable.
-const { EVENTS } = require('../shared/protocol');
+const { EVENTS, DEVICE_REFUSED } = require('../shared/protocol');
 
 const REMOVED_MESSAGE = 'This device was removed from the hub. Pair it again to continue.';
 const BATCH = 100;
@@ -8,7 +8,9 @@ const SEND_TIMEOUT_MS = 30000;
 
 class RemovedError extends Error {}
 
-function create({ cfg, outbox, onCommand, onRemoved, pollWait = 25, backoff = [1000, 2000, 5000, 10000], log = console.log, error = console.error }) {
+// onRefused is called at once when the hub refuses the token, onRemoved after that. A handled command
+// is acked once whenSaved() resolves: the hub then forgets it, so its result must be on disk.
+function create({ cfg, outbox, onCommand, onRemoved, onRefused = () => {}, whenSaved = () => outbox.files.saved(), pollWait = 25, backoff = [1000, 2000, 5000, 10000], log = console.log, error = console.error }) {
   const base = String(cfg.hubUrl).replace(/\/+$/, '');
   let running = false;
   let removed = false;
@@ -27,14 +29,17 @@ function create({ cfg, outbox, onCommand, onRemoved, pollWait = 25, backoff = [1
       headers: { Authorization: 'Bearer ' + cfg.token, 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body)
     });
-    if (res.status === 401) throw new RemovedError(REMOVED_MESSAGE);
+    if (res.status === 401) {
+      const answer = await res.json().catch(() => null);
+      if (answer && answer.error === DEVICE_REFUSED) throw new RemovedError(REMOVED_MESSAGE);
+    }
     if (!res.ok) throw new Error('Hub answered ' + res.status);
     return res.json();
   }
 
   async function sendAll() {
-    while (outbox.size || acks.length) {
-      const events = outbox.pending().slice(0, BATCH);
+    while (outbox.ready().length || acks.length) {
+      const events = outbox.ready().slice(0, BATCH);
       const ack = acks.slice();
       const signal = AbortSignal.any([stopping.signal, AbortSignal.timeout(SEND_TIMEOUT_MS)]);
       await request('POST', '/runner/events', { epoch: outbox.epoch, events, ack }, signal);
@@ -60,6 +65,7 @@ function create({ cfg, outbox, onCommand, onRemoved, pollWait = 25, backoff = [1
     if (removed) return;
     removed = true;
     running = false;
+    onRefused();
     error(REMOVED_MESSAGE);
     if (abort) abort.abort();
     wakeAll();
@@ -86,7 +92,7 @@ function create({ cfg, outbox, onCommand, onRemoved, pollWait = 25, backoff = [1
 
   async function sendStep() {
     await flush();
-    await new Promise((resolve) => { wakers.send = resolve; if (outbox.size || acks.length) resolve(); });
+    await new Promise((resolve) => { wakers.send = resolve; if (outbox.ready().length || acks.length) resolve(); });
   }
 
   // Handle a command without holding up the poll loop: a slow one (a clone, a merge) must not delay
@@ -102,9 +108,12 @@ function create({ cfg, outbox, onCommand, onRemoved, pollWait = 25, backoff = [1
       } catch (e) {
         outbox.push({ type: EVENTS[1], taskId: cmd.taskId, entry: { kind: 'Error', text: 'Could not handle "' + cmd.type + '": ' + (e && e.message || e) } });
       }
-      inflight.delete(cmd.id);
-      acks.push(cmd.id);
-      if (wakers.send) wakers.send();
+      // Not waited for here: a locked file must not hold up the task's next command.
+      whenSaved().then(() => {
+        inflight.delete(cmd.id);
+        acks.push(cmd.id);
+        if (wakers.send) wakers.send();
+      });
     });
     chains.set(key, run);
     run.then(() => { if (chains.get(key) === run) chains.delete(key); });
@@ -129,7 +138,7 @@ function create({ cfg, outbox, onCommand, onRemoved, pollWait = 25, backoff = [1
       if (running || removed) return;
       running = true;
       stopping = new AbortController();
-      outbox.onPush(() => { if (wakers.send) wakers.send(); });
+      outbox.onReady(() => { if (wakers.send) wakers.send(); });
       loops = [loop('send', sendStep), loop('poll', pollStep)];
     },
     async stop() {

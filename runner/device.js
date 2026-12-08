@@ -4,12 +4,16 @@
 // removal on the hub move it between the two; the process and the page stay up.
 const path = require('path');
 const config = require('./config');
+const files = require('./files');
 const localui = require('./localui');
 const runnerLib = require('./index');
 const { REMOVED_MESSAGE } = require('./hubclient');
 
 const WEB_DIR = path.join(__dirname, '..', 'web');
 const PAIR_TIMEOUT_MS = 30000;
+const SAVE_WAIT_MS = 5000;
+const RETRY_START_MS = 2000;
+const EXIT_WAIT_MS = 20000;
 
 // Trade the hub password for a device token. The saved deviceId brings back the same device.
 async function pairLogin({ hubUrl, password, name, deviceId, signal }) {
@@ -43,13 +47,20 @@ async function listen(opts) {
 }
 
 // `dir` holds config.json and the runner's folders. cfg is shared with the page and the runner, so
-// it is changed in place. Extra options go to startRunner.
-async function start({ dir, cfg = config.load(dir), webDir = WEB_DIR, port = cfg.uiPort, ...runnerOpts }) {
+// it is changed in place. Aborting `signal` is the same as stop(), also during the start. Extra
+// options go to startRunner.
+async function start({ dir, cfg, webDir = WEB_DIR, port, signal, ...runnerOpts }) {
+  if (!cfg) cfg = await config.open(dir);
+  if (port === undefined) port = cfg.uiPort;
   const error = runnerOpts.error || console.error;
   let current = null; // {token, runner}: the runner and the token it was started for
-  let changes = Promise.resolve(); // runner stops and starts, one at a time (they share a lock)
+  let changes = Promise.resolve(); // runner stops and starts, one at a time
+  let retryTimer = null;
   let stopping = null;
   const quit = new AbortController();
+  const group = files.create({ error });
+  const configOut = group.open(config.file(dir));
+  const saveConfig = () => configOut.write(config.toText(cfg));
 
   const state = () => (current && current.token === cfg.token ? 'running' : 'setup');
 
@@ -58,21 +69,28 @@ async function start({ dir, cfg = config.load(dir), webDir = WEB_DIR, port = cfg
     const run = changes.then(async () => {
       const wanted = () => (quit.signal.aborted ? '' : cfg.token);
       if (current && current.token !== wanted()) {
-        const old = current.runner;
+        // Resolves when the old runner's work has really ended: the new one uses the same files.
+        await current.runner.stop();
         current = null;
-        // stop() waits for commands in progress first, which can take minutes (a clone). The agents
-        // must not work on until then.
-        for (const r of await Promise.allSettled([old.stop(), old.agent.shutdown()])) {
-          if (r.status === 'rejected') error('[device] the runner did not stop cleanly:', r.reason);
-        }
       }
-      const token = wanted();
-      if (current || !token) return;
-      const runner = await runnerLib.startRunner({ ...runnerOpts, cfg, dir, onRemoved: () => unpair(token) });
-      current = { token, runner };
+      await files.retryLocked(async () => {
+        const token = wanted();
+        if (current || !token) return;
+        const runner = await runnerLib.startRunner({ ...runnerOpts, cfg, dir, onRefused: () => unpair(token) });
+        current = { token, runner };
+      });
     });
     changes = run.catch(() => {});
     return run;
+  }
+
+  // The device is paired but its runner did not start (a locked file, a full disk): the page stays
+  // up and the start is tried again.
+  function startLater(e) {
+    if (quit.signal.aborted || !cfg.token) return;
+    error('[device] the runner could not start, trying again: ' + e.message);
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => syncRunner().catch(startLater), RETRY_START_MS);
   }
 
   // The hub no longer accepts `token`. The runner and the page both report this, so only the first
@@ -81,41 +99,56 @@ async function start({ dir, cfg = config.load(dir), webDir = WEB_DIR, port = cfg
   function unpair(token) {
     if (!token || cfg.token !== token) return;
     cfg.token = '';
-    // If this fails, the old token is refused again after a restart.
-    try { config.save(dir, cfg); } catch (e) { error('[device] could not save config.json:', e.message); }
-    syncRunner().catch((e) => error('[device]', e));
+    saveConfig(); // if it never gets to the disk, the old token is refused again after a restart
+    syncRunner().catch(startLater);
   }
 
   async function onPair({ hubUrl, password, name }) {
     const { token, deviceId } = await pairLogin({ hubUrl, password, name, deviceId: cfg.deviceId, signal: quit.signal });
     Object.assign(cfg, { hubUrl, deviceName: name, token, deviceId });
     try {
-      config.save(dir, cfg);
+      saveConfig();
+      if (!(await group.saved(SAVE_WAIT_MS))) throw new Error('Could not save config.json: ' + group.problem.message);
       await syncRunner();
     } catch (e) {
       unpair(token);
       throw e;
     }
     if (cfg.token !== token) throw new Error(REMOVED_MESSAGE);
+    delete cfg.problem;
   }
 
   // The page first: a second copy of the app fails here, before it touches the runner's data.
   // The page reports a rejection only while cfg.token is the rejected token.
   const page = await listen({ port, webDir, getConfig: () => cfg, onPair, onRejected: () => unpair(cfg.token) });
 
+  // For the end of the process, so it does not wait forever. What is cut off then is picked up by
+  // recovery at the next start.
   function stop() {
-    if (!stopping) {
-      quit.abort();
-      stopping = Promise.all([page.close(), syncRunner()]).then(() => {});
-    }
+    if (stopping) return stopping;
+    quit.abort();
+    clearTimeout(retryTimer);
+    let limit;
+    stopping = Promise.race([
+      Promise.all([page.close(), syncRunner(), group.saved()]),
+      new Promise((resolve) => { limit = setTimeout(() => { error('[device] stopped before all work had ended'); resolve(); }, EXIT_WAIT_MS); })
+    ]).then(() => clearTimeout(limit));
     return stopping;
   }
+  const stopped = new Promise((resolve, reject) => {
+    if (!signal) return;
+    const onAbort = () => stop().then(resolve, reject);
+    if (signal.aborted) onAbort(); else signal.addEventListener('abort', onAbort, { once: true });
+  });
 
   try {
-    await syncRunner();
+    await Promise.race([syncRunner(), stopped]);
   } catch (e) {
-    await stop();
-    throw e;
+    if (e.code === 'RUNNER_RUNNING') {
+      await stop();
+      throw e;
+    }
+    startLater(e);
   }
   return { url: page.url, state, stop };
 }

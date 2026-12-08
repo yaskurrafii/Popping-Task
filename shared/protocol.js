@@ -9,5 +9,7 @@ const RUNNER_TASK_FIELDS = [
   'status', 'progress', 'todos', 'question', 'summary', 'costUsd', 'error', 'branch', 'worktrees',
   'startedAt', 'finishedAt', 'doneAt', 'lastActivityAt', 'pause', 'hold'
 ];
+// The hub's 401 for an unknown token. Any other 401 does not mean that the device was removed.
+const DEVICE_REFUSED = 'Unknown or removed device';
 
-module.exports = { COMMANDS, EVENTS, STATUSES, RUNNER_TASK_FIELDS };
+module.exports = { DEVICE_REFUSED, COMMANDS, EVENTS, STATUSES, RUNNER_TASK_FIELDS };

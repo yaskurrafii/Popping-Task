@@ -97,10 +97,16 @@ function createPauser({ store, agent, cfg = {}, outbox = null, clock = limits.re
     const now = clock.now();
     const at = until != null ? until + limits.LIMIT_MARGIN_MS : now + limits.LIMIT_RETRY_MS;
     limit = { until, note: 'Claude limit reached on ' + device() + ', resumes at ' + hhmm(until != null ? until : at) };
-    if (!stopped) limitTimer = clock.setTimeout(() => { limitTimer = null; checkLimit(); }, Math.max(0, at - now));
+    if (!stopped) limitTimer = clock.setTimeout(() => { limitTimer = null; checkLimit().catch((e) => onCheckError(e, () => armLimit(null))); }, Math.max(0, at - now));
     for (const t of limitedTasks()) t.pause = { kind: 'limit', until, note: limit.note };
     store.save();
     if (!quiet) pushStatus();
+  }
+
+  // A check that broke counts as one that did not pass: check again later.
+  function onCheckError(e, again) {
+    console.error('[runner] could not check whether paused tasks can go on:', e);
+    if (!stopped) again();
   }
 
   function clearLimit() {
@@ -212,7 +218,9 @@ function createPauser({ store, agent, cfg = {}, outbox = null, clock = limits.re
     netTimers.delete(t.id);
     if (stopped) return;
     const attempt = (t.reconnect && t.reconnect.attempt) || 0;
-    netTimers.set(t.id, clock.setTimeout(() => checkNet(t.id), limits.backoff(attempt)));
+    netTimers.set(t.id, clock.setTimeout(() => {
+      checkNet(t.id).catch((e) => onCheckError(e, () => { if (netPaused(t)) armNet(t); }));
+    }, limits.backoff(attempt)));
   }
 
   const netPaused = (t) => t && store.task(t.id) && t.status === 'paused' && t.pause && t.pause.kind === 'network' && !agent.isRunning(t.id);

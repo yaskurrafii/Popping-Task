@@ -1,13 +1,15 @@
 'use strict';
 // Runs tasks with the Claude Code CLI (`claude -p`) on this device and turns its stream-json
 // output into activity log entries, which the local store forwards to the hub.
-const { spawn, execFile } = require('child_process');
+const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const git = require('./git');
 const github = require('./github');
 const folderRules = require('./folders');
 const limits = require('./limits');
+const files = require('./files');
+const { marked, killTree, hasExited } = require('./proc');
 
 const DEFAULT_TOOLS = ['Read', 'Edit', 'Write', 'MultiEdit', 'Glob', 'Grep', 'LS', 'TodoWrite', 'NotebookEdit', 'Bash', 'mcp__taskpilot__ask_user'];
 // Taskpilot owns commits, pushes and branches, so the agent may not do these.
@@ -76,6 +78,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
   let askServer = { port: 0, secret: '' };
   // Pauses tasks on a usage limit or network loss (recovery.createPauser); without one they fail.
   let pauser = null;
+  let closing = false; // shutdown() was called: nothing new starts
   github.configure(cfg);
 
   function setAskServer(a) { askServer = a; }
@@ -156,12 +159,13 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
   // 'yes' when wt.prNumber is this task's PR (head is t.branch in wt.slug, base is wt.base).
   // 'no' on a confirmed mismatch: the number is dropped, with an Error entry.
   // 'unknown' when GitHub could not be asked (offline, rate limit…): the number is kept.
-  async function trustPR(t, wt) {
+  async function trustPR(t, wt, signal) {
     if (ownPRs.has(prKey(t, wt))) return 'yes';
     let pr;
     try {
-      pr = await github.getPR(wt.slug, wt.prNumber);
+      pr = await github.getPR(wt.slug, wt.prNumber, signal);
     } catch (e) {
+      if (signal && signal.aborted) throw e;
       store.log(t, 'Error', 'Could not check pull request #' + wt.prNumber + ' in ' + wt.slug, { mono: e.message });
       return 'unknown';
     }
@@ -254,10 +258,8 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
     return 'Task ' + t.key + ': ' + t.title + (t.details ? '\n\n' + t.details : '');
   }
 
-  function writeMcpConfig(t) {
-    const dir = path.join(TP_DIR, 'mcp');
-    fs.mkdirSync(dir, { recursive: true });
-    const file = path.join(dir, t.key + '.json');
+  async function writeMcpConfig(t) {
+    const file = path.join(TP_DIR, 'mcp', t.key + '.json');
     const mcp = {
       mcpServers: {
         taskpilot: {
@@ -267,7 +269,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
         }
       }
     };
-    fs.writeFileSync(file, JSON.stringify(mcp, null, 2));
+    await files.retryLocked(() => files.replace(file, JSON.stringify(mcp, null, 2)));
     return file;
   }
 
@@ -289,9 +291,16 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
     t.progress = t.progress || 5;
     t.lastActivityAt = Date.now();
     store.save();
+    if (closing) { // recovery deals with it after the restart
+      runs.delete(t.id);
+      run.markExited();
+      return;
+    }
 
+    let mcpConfig;
     try {
       await prepare(t);
+      mcpConfig = await writeMcpConfig(t);
     } catch (e) {
       runs.delete(t.id);
       run.markExited();
@@ -310,14 +319,14 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
     const dirs = (t.worktrees || []).map((w) => w.path);
     const tools = allowedTools();
     const args = ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits',
-      '--mcp-config', writeMcpConfig(t), '--strict-mcp-config',
+      '--mcp-config', mcpConfig, '--strict-mcp-config',
       '--allowedTools'].concat(tools, ['--disallowedTools'], BLOCKED_TOOLS);
     if (dirs.length > 1) args.push('--add-dir', ...dirs.slice(1));
     args.push('--append-system-prompt', systemPrompt(t));
     if (t.model && t.model !== 'default') args.push('--model', t.model);
     if (resume) args.push('--resume', t.sessionId);
 
-    const env = claudeEnv();
+    const { env, mark } = marked(claudeEnv());
 
     let child;
     try {
@@ -329,6 +338,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
       return fail(t, e.message);
     }
     run.child = child;
+    run.kill = () => killTree(child, mark);
 
     let buf = '';
     child.stdout.setEncoding('utf8');
@@ -354,6 +364,13 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
       run.markExited();
       cancelQuestion(t);
       onExit(t, run, code, err).catch((e) => fail(t, e.message));
+    };
+    // A process the agent left behind can keep its output open. Once the agent itself is gone and was
+    // asked to stop, do not wait for that forever.
+    run.giveUp = () => {
+      child.stdout.destroy();
+      child.stderr.destroy();
+      done(null, null);
     };
     child.on('error', (e) => done(null, e));
     child.on('close', (code) => done(code, null));
@@ -511,7 +528,12 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
   // an agent or a second finish on the same worktree, and delete/shutdown wait for it.
   async function finish(t) {
     if (runs.has(t.id)) return;
-    const run = { child: null, tools: new Map(), stderr: '', result: null, stopReason: null, done: false, finishing: true };
+    if (closing) {
+      t.finishing = true;
+      store.save();
+      return;
+    }
+    const run = { child: null, tools: new Map(), stderr: '', result: null, stopReason: null, done: false, finishing: true, abort: new AbortController() };
     run.exited = new Promise((resolve) => { run.markExited = resolve; });
     runs.set(t.id, run);
     t.finishing = true;
@@ -520,11 +542,11 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
     try {
       await finishWork(t, run);
     } catch (e) {
-      // The runner is shutting down mid-push: keep t.finishing so recovery pushes again after the restart.
+      // The runner is shutting down: keep t.finishing so recovery finishes the job after the restart.
       if (!e.shutdown) throw e;
       interrupted = true;
     } finally {
-      if (!interrupted) delete t.finishing;
+      if (!interrupted || run.stopReason === 'requeue') delete t.finishing;
       runs.delete(t.id);
       run.markExited();
       if (run.stopReason === 'requeue') toQueue(t);
@@ -533,16 +555,15 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
   }
 
   // Push, retrying network errors with the network back-off (until the give-up time or a stop).
-  // A shutdown while waiting throws an error marked `shutdown`, which finish leaves for recovery.
   async function pushWithRetry(t, wt, run) {
     const since = clock.now();
     for (let attempt = 0; ; attempt++) {
       try {
-        return await git.push(wt.path, t.branch);
+        return await git.push(wt.path, t.branch, run.abort.signal);
       } catch (e) {
+        checkAbort(run);
         const wait = limits.backoff(attempt);
         const network = limits.classify({ stderr: e.message }).kind === 'network';
-        if (network && run.stopReason === 'shutdown') throw Object.assign(new Error('The runner stopped before the push'), { shutdown: true });
         if (run.stopReason || !network || clock.now() + wait - since > limits.GIVE_UP_MS) throw e;
         store.log(t, 'Error', 'Could not reach ' + wt.slug + ' to push. Trying again in ' + showWait(wait), { mono: e.message });
         await new Promise((resolve) => {
@@ -550,27 +571,40 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
           run.wake = () => { clock.clearTimeout(timer); resolve(); };
         });
         run.wake = null;
-        if (run.stopReason === 'shutdown') throw Object.assign(new Error('The runner stopped before the push'), { shutdown: true });
+        checkAbort(run);
         if (run.stopReason) throw e;
       }
     }
   }
 
+  // After a shutdown nothing more is committed, pushed or opened. The error is marked `shutdown`,
+  // which finish leaves for recovery.
+  function checkAbort(run) {
+    if (run.abort.signal.aborted) throw Object.assign(new Error('The runner stopped before the task was finished'), { shutdown: true });
+  }
+
   async function finishWork(t, run) {
+    const { signal } = run.abort;
     // Never commit anywhere but the task branch (the agent may have switched branches).
     for (const wt of t.worktrees || []) {
-      try { await checkWorktree(wt, t.branch); } catch (e) { return fail(t, e.message); }
+      try {
+        await checkWorktree(wt, t.branch);
+        await git.clearLocks(wt.path, t.branch); // from a finish that was cut off
+      } catch (e) { return fail(t, e.message); }
     }
+    checkAbort(run);
     store.log(t, 'Think', 'Agent finished. Committing and pushing the changes…');
     const message = t.key + ': ' + t.title + '\n\nDone by Claude Code via Taskpilot.';
     const body = t.title + '\n\nCreated by Taskpilot (Claude Code), task ' + t.key + '.\n\n' + (t.summary || '');
     for (const wt of t.worktrees || []) {
       wt.error = null;
       try {
-        const c = await git.commitAll(wt.path, message);
+        const c = await git.commitAll(wt.path, message, signal);
         if (c) {
           store.log(t, 'Result', 'Committed ' + c.sha + ' in ' + wt.label, { mono: c.stat });
           wt.committed = true;
+        } else if (!wt.committed && (await git.git(['log', '-1', '--format=%s'], wt.path)) === message.split('\n')[0].trim()) {
+          wt.committed = true; // by a finish that was cut off right after the commit
         } else if (!wt.committed) {
           store.log(t, 'Result', 'No changes in ' + wt.label);
           continue;
@@ -579,14 +613,16 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
           store.log(t, 'Result', wt.label + ' has no GitHub remote, so the commit stays on the local branch', { mono: t.branch });
           continue;
         }
+        checkAbort(run);
         await pushWithRetry(t, wt, run);
         wt.pushed = true;
         store.log(t, 'PR', 'Pushed the branch to ' + wt.slug, { mono: t.branch });
+        checkAbort(run);
         if (github.token()) {
           // Not checked: createPR finds this branch's PR if one exists. If that fails too, the
           // number is kept (the error is logged below) and approve checks it again.
-          if (!wt.prNumber || (await trustPR(t, wt)) !== 'yes') {
-            const pr = await github.createPR(wt.slug, t.branch, wt.base, t.key + ': ' + t.title, body);
+          if (!wt.prNumber || (await trustPR(t, wt, signal)) !== 'yes') {
+            const pr = await github.createPR(wt.slug, t.branch, wt.base, t.key + ': ' + t.title, body, signal);
             wt.prNumber = pr.number;
             wt.prUrl = pr.url;
             ownPRs.add(prKey(t, wt));
@@ -597,7 +633,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
           store.log(t, 'PR', 'Branch is on GitHub. Open the link to create a pull request', { mono: wt.compareUrl });
         }
       } catch (e) {
-        if (e.shutdown) throw e;
+        checkAbort(run);
         wt.error = e.message;
         store.log(t, 'Error', 'Could not finish ' + wt.label, { mono: e.message });
       }
@@ -622,11 +658,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
     if (!run) return false;
     run.stopReason = reason;
     if (run.wake) run.wake(); // a finish waiting to retry a push
-    const child = run.child;
-    if (child && child.pid) {
-      if (process.platform === 'win32') execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {});
-      else child.kill('SIGTERM');
-    }
+    if (run.kill) run.kill();
     return true;
   }
 
@@ -787,9 +819,24 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = LEGACY_WORKTRE
 
   // ---------- lifecycle ----------
 
-  // Stop every agent (process trees killed) and wait for them; worktrees stay on disk.
+  // Stop every agent and every finish (process trees killed) and wait until they are really gone, so
+  // that nothing of this runner writes to a worktree or a file any more. Worktrees stay on disk.
   function shutdown() {
-    return Promise.all(runningIds().map((id) => stopAndWait(store.task(id) || { id }, 'shutdown')));
+    closing = true;
+    return Promise.all(Array.from(runs, async ([id, run]) => {
+      // A task that is being deleted or moved to the queue still is.
+      const keep = run.stopReason === 'delete' || run.stopReason === 'requeue';
+      stop({ id }, keep ? run.stopReason : 'shutdown');
+      if (run.abort) run.abort.abort();
+      if (!run.child) return run.exited;
+      const timer = setInterval(() => {
+        if (!hasExited(run.child)) return;
+        clearInterval(timer);
+        setTimeout(run.giveUp, KILL_WAIT_MS).unref();
+      }, 100);
+      await run.exited;
+      clearInterval(timer);
+    }));
   }
 
   return {

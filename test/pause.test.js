@@ -459,3 +459,39 @@ test('after stop() no limit or network timer is armed', () => {
   assert.strictEqual(tasks[0].status, 'paused');
   assert.strictEqual(tasks[1].status, 'paused');
 });
+
+test('a network check that breaks is tried again', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  writeScript(errorResult(NET_ERROR));
+  const id = await newTask('Job');
+  await until(() => runner.store.task(id) && runner.store.task(id).status === 'paused');
+  const local = runner.store.task(id);
+  let broken = 0;
+  netUp = { then() { broken++; throw new Error('boom'); } }; // makes netCheck() reject
+  writeScript(okResult);
+  clock.advance(30e3);
+  await until(() => broken === 1);
+  await until(() => clock.pending() > 0);
+  assert.strictEqual(local.status, 'paused');
+  netUp = true;
+  clock.advance(5 * MIN);
+  await until(() => local.status === 'review');
+});
+
+test('a limit check that breaks is tried again', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  writeScript(errorResult('Claude AI usage limit reached'));
+  const id = await newTask('Job');
+  await until(() => runner.store.task(id) && runner.store.task(id).status === 'paused');
+  const local = runner.store.task(id);
+  process.env.FAKE_CLAUDE_CHECK = OK_CHECK;
+  writeScript(okResult);
+  const { bin } = runner.cfg.claude;
+  runner.cfg.claude.bin = 5; // execFile throws
+  clock.advance(16 * MIN);
+  await until(() => clock.pending() > 0);
+  assert.strictEqual(local.status, 'paused');
+  runner.cfg.claude.bin = bin;
+  clock.advance(16 * MIN);
+  await until(() => local.status === 'review');
+});

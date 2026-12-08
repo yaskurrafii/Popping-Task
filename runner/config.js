@@ -3,6 +3,9 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const files = require('./files');
+
+const OPEN_WAIT_MS = 30000;
 
 function defaults() {
   return {
@@ -46,25 +49,49 @@ function seedFromEnv(cfg, envFile) {
   if (env.CLAUDE_ALLOWED_TOOLS) cfg.allowedTools = env.CLAUDE_ALLOWED_TOOLS;
 }
 
+// Keep an unreadable config.json for inspection, once (it stays in place until the next save).
+function keepCorrupt(dir) {
+  const text = fs.readFileSync(file(dir));
+  const copies = fs.readdirSync(dir).filter((f) => f.startsWith('config.json.corrupt-'));
+  const same = copies.find((f) => text.equals(fs.readFileSync(path.join(dir, f))));
+  if (same) return same;
+  const name = 'config.json.corrupt-' + Date.now();
+  fs.writeFileSync(path.join(dir, name), text);
+  return name;
+}
+
 // opts.envFile: when there is no config.json yet, start from the settings in that .env file.
+// A file that cannot be read now (locked) throws. One that is not valid JSON is kept as a copy, and
+// cfg.problem (not saved) says so.
 function load(dir, opts) {
   const cfg = defaults();
-  try {
-    const saved = JSON.parse(fs.readFileSync(file(dir), 'utf8'));
+  let saved;
+  try { saved = files.readJson(file(dir)); } catch (e) {
+    if (e.code) throw e;
+    saved = null;
+  }
+  if (saved === undefined) {
+    if (opts && opts.envFile) seedFromEnv(cfg, opts.envFile);
+  } else if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {
+    const problem = 'config.json is damaged, so this device must be set up again. The old file was kept as ' + keepCorrupt(dir) + '.';
+    Object.defineProperty(cfg, 'problem', { value: problem, enumerable: false, configurable: true });
+    console.error('[runner] ' + problem);
+  } else {
     Object.assign(cfg, saved);
     cfg.claude = Object.assign(defaults().claude, saved.claude);
-  } catch (e) {
-    if (e.code !== 'ENOENT') console.error('[runner] could not read config.json, using defaults:', e.message);
-    else if (opts && opts.envFile) seedFromEnv(cfg, opts.envFile);
   }
   return cfg;
 }
 
-function save(dir, cfg) {
-  fs.mkdirSync(dir, { recursive: true });
-  const tmp = file(dir) + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2));
-  fs.renameSync(tmp, file(dir));
+// load(), but waits for a locked file.
+async function open(dir, opts) {
+  try { return await files.retryLocked(() => load(dir, opts), OPEN_WAIT_MS); } catch (e) {
+    throw new Error('Could not read config.json: ' + e.message);
+  }
 }
 
-module.exports = { load, save, defaults };
+const toText = (cfg) => JSON.stringify(cfg, null, 2);
+
+function save(dir, cfg) { files.replace(file(dir), toText(cfg)); }
+
+module.exports = { load, open, save, file, toText, defaults };

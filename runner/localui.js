@@ -9,10 +9,10 @@ const os = require('os');
 const path = require('path');
 const { pipeline } = require('stream');
 const { resolveStatic } = require('../shared/static');
+const { DEVICE_REFUSED } = require('../shared/protocol');
 
 const SETUP_PAGE = path.join(__dirname, 'ui', 'setup.html');
 const DEFAULT_HUB = 'http://localhost:4321';
-const DEVICE_REFUSED = 'Unknown or removed device'; // the hub's 401 for a bad device token
 const MAX_BODY = 1e6;
 // The paths the hub's API uses. No dots and no percent-encoding, so the hub cannot read one as
 // something outside /api/.
@@ -205,7 +205,10 @@ async function create({ port, webDir, getConfig, onPair, onRejected }) {
     if (req.method === 'POST' && p === '/local/pair') return pair(req, res);
     if (req.method !== 'GET') throw new HttpError(404, 'Not found');
     const cfg = getConfig();
-    if (p === '/local/status') return sendJson(res, 200, { paired: !!cfg.token, hubUrl: cfg.hubUrl || DEFAULT_HUB, deviceName: cfg.deviceName || os.hostname() });
+    if (p === '/local/status') {
+      const status = { paired: !!cfg.token, hubUrl: cfg.hubUrl || DEFAULT_HUB, deviceName: cfg.deviceName || os.hostname() };
+      return sendJson(res, 200, cfg.problem ? { ...status, problem: cfg.problem } : status);
+    }
     if (p === '/setup') return cfg.token ? redirect(res, '/') : sendFile(res, SETUP_PAGE);
     if (p === '/' && !cfg.token) return redirect(res, '/setup');
     const file = resolveStatic(webDir, p);

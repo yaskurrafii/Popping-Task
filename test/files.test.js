@@ -66,6 +66,21 @@ for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
   });
 }
 
+test('a write that fails does not replace newer data that came while it was being written', async (t) => {
+  const group = files.create({ error() {} });
+  const a = group.open(path.join(dir, 'a'));
+  const rename = fs.renameSync;
+  const fail = t.mock.method(fs, 'renameSync', () => {
+    fail.mock.restore();
+    a.write('new');
+    throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+  });
+  a.write('old');
+  await group.saved();
+  assert.strictEqual(fs.renameSync === rename, true, 'the first attempt failed');
+  assert.strictEqual(read('a'), 'new');
+});
+
 test('a file waits for the ones opened before it, not for the ones after it', async () => {
   const group = files.create({ error() {} });
   const [a, b, c] = ['a', 'b', 'c'].map((f) => group.open(path.join(dir, f)));

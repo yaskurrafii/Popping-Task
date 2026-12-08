@@ -100,6 +100,7 @@ function wire({ cfg, outbox, store, agent, commands, pauser, login, asks, onRemo
   const client = hubclient.create(Object.assign({
     cfg,
     outbox,
+    onArrived: (cmd) => commands.arrived(cmd),
     onCommand: (cmd) => commands.handle(cmd),
     // Removed on the hub: stop the agents but keep their worktrees (hubclient prints the message).
     onRemoved: async () => {

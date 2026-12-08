@@ -60,34 +60,85 @@ function clone(url, dest) {
   return git(['clone', url, dest], path.dirname(dest), { timeout: 10 * 60 * 1000 });
 }
 
-// git can fail when another process changes the list of worktrees of the same repo, so those changes
-// wait for each other.
-const changing = new Map(); // repo root -> promise of its last change
-function inTurn(repoRoot, change) {
-  const key = path.resolve(repoRoot).toLowerCase();
-  const run = (changing.get(key) || Promise.resolve()).then(change);
-  const ended = run.then(() => {}, () => {}).then(() => { if (changing.get(key) === ended) changing.delete(key); });
-  changing.set(key, ended);
-  return run;
-}
+// git can fail when two processes add a worktree to the same repo at the same moment, so adds wait for
+// each other. Removing one does not wait: a checkout hook can take long.
+const ADD_LIMIT_MS = 10 * 60 * 1000;
+const ADD_TRIES = 3;
+const adding = new Map(); // git dir of the repo -> promise of its last add
 
-function addWorktree(repoRoot, wtPath, branch) {
-  return inTurn(repoRoot, async () => {
-    fs.mkdirSync(path.dirname(wtPath), { recursive: true });
-    const exists = await git(['rev-parse', '--verify', '--quiet', 'refs/heads/' + branch], repoRoot).then(() => true, () => false);
-    if (exists) return git(['worktree', 'add', wtPath, branch], repoRoot);
-    return git(['worktree', 'add', '-b', branch, wtPath, 'HEAD'], repoRoot);
+// `signal` ends the wait at once; the turn is then skipped.
+function inTurn(key, signal, add) {
+  const stopped = () => new Error('git worktree was stopped');
+  let begun = false;
+  const run = (adding.get(key) || Promise.resolve()).then(() => {
+    if (signal && signal.aborted) throw stopped();
+    begun = true;
+    return add();
+  });
+  const ended = run.then(() => {}, () => {}).then(() => { if (adding.get(key) === ended) adding.delete(key); });
+  adding.set(key, ended);
+  return new Promise((resolve, reject) => {
+    const leave = () => { if (!begun) reject(stopped()); };
+    if (signal) signal.addEventListener('abort', leave, { once: true });
+    run.then(resolve, reject);
   });
 }
 
-function removeWorktree(repoRoot, wtPath) {
-  return inTurn(repoRoot, async () => {
-    if (!fs.existsSync(wtPath)) {
-      await git(['worktree', 'prune'], repoRoot).catch(() => {});
-      return;
+// When aborted, or after `limit` ms, git and its hooks are killed and what they made is removed.
+async function addWorktree(repoRoot, wtPath, branch, { signal, limit = ADD_LIMIT_MS } = {}) {
+  // Not the root: a linked worktree has its own, and shares the list with its repo.
+  const common = fs.realpathSync.native(path.resolve(repoRoot, await git(['rev-parse', '--git-common-dir'], repoRoot)));
+  return inTurn(common.toLowerCase(), signal, async () => {
+    const stop = new AbortController();
+    const onAbort = () => stop.abort();
+    if (signal) signal.addEventListener('abort', onAbort);
+    let late = false;
+    const timer = setTimeout(() => { late = true; stop.abort(); }, limit);
+    try {
+      return await tryAdd(repoRoot, wtPath, branch, stop.signal);
+    } catch (e) {
+      if (!stop.signal.aborted) throw e;
+      await dropWorktree(repoRoot, wtPath, path.join(common, 'refs', 'heads', branch + '.lock'));
+      if (late) throw new Error('Creating the working copy took more than ' + Math.round(limit / 60000) + ' minutes, so it was stopped. The likely cause is a post-checkout hook in ' + repoRoot + ' that does not end.');
+      throw e;
+    } finally {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
     }
-    await git(['worktree', 'remove', '--force', wtPath], repoRoot);
   });
+}
+
+// Removing the repo's last worktree also deletes .git/worktrees, at times just when an add needs it. The
+// add then fails before it has made anything, and is tried again.
+async function tryAdd(repoRoot, wtPath, branch, signal) {
+  fs.mkdirSync(path.dirname(wtPath), { recursive: true });
+  for (let n = 1; ; n++) {
+    const exists = await git(['rev-parse', '--verify', '--quiet', 'refs/heads/' + branch], repoRoot).then(() => true, () => false);
+    try {
+      return await git(['worktree', 'add'].concat(exists ? [wtPath, branch] : ['-b', branch, wtPath, 'HEAD']), repoRoot, { signal });
+    } catch (e) {
+      if (signal.aborted || n === ADD_TRIES || fs.existsSync(wtPath)) throw e;
+    }
+  }
+}
+
+// A worktree whose add was killed: git may still have it locked, which takes --force twice.
+async function dropWorktree(repoRoot, wtPath, branchLock) {
+  try {
+    await fs.promises.rm(wtPath, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await fs.promises.rm(branchLock, { force: true });
+    await git(['worktree', 'remove', '--force', '--force', wtPath], repoRoot).catch(() => {}); // not in the list yet
+  } catch (e) {
+    console.error('[runner] could not remove the unfinished working copy', wtPath, e.message);
+  }
+}
+
+async function removeWorktree(repoRoot, wtPath) {
+  if (!fs.existsSync(wtPath)) {
+    await git(['worktree', 'prune'], repoRoot).catch(() => {});
+    return;
+  }
+  await git(['worktree', 'remove', '--force', wtPath], repoRoot);
 }
 
 // Commit everything in the worktree. Returns null when there is nothing to commit.

@@ -9,8 +9,9 @@ const SEND_TIMEOUT_MS = 30000;
 class RemovedError extends Error {}
 
 // onRefused is called at once when the hub refuses the token, onRemoved after that. A handled command
-// is acked once whenSaved() resolves: the hub then forgets it, so its result must be on disk.
-function create({ cfg, outbox, onCommand, onRemoved, onRefused = () => {}, whenSaved = () => outbox.files.saved(), pollWait = 25, backoff = [1000, 2000, 5000, 10000], log = console.log, error = console.error }) {
+/// is acked once whenSaved() resolves: the hub then forgets it, so its result must be on disk. onArrived gets
+// each command at once, onCommand when the earlier commands for the same task have been handled.
+function create({ cfg, outbox, onCommand, onArrived = () => {}, onRemoved, onRefused = () => {}, whenSaved = () => outbox.files.saved(), pollWait = 25, backoff = [1000, 2000, 5000, 10000], log = console.log, error = console.error }) {
   const base = String(cfg.hubUrl).replace(/\/+$/, '');
   let running = false;
   let removed = false;
@@ -101,6 +102,7 @@ function create({ cfg, outbox, onCommand, onRemoved, onRefused = () => {}, whenS
   // settled.
   function dispatch(cmd) {
     inflight.add(cmd.id);
+    onArrived(cmd);
     const ids = cmd.taskId ? [cmd.taskId] : (cmd.payload && cmd.payload.taskIds) || [];
     const keys = ids.length ? ids.map((id) => 'task:' + id) : ['cmd:' + cmd.id];
     const run = Promise.all(keys.map((key) => chains.get(key))).then(async () => {

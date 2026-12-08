@@ -113,8 +113,15 @@ function create({ cfg, store, agent, outbox, dataDir, workspace, pauser = null, 
     }
   };
 
+  // Called when a command arrives; handle() follows once the task's earlier commands are done.
+  function arrived(cmd) {
+    if (!['requeue', 'delete', 'release'].includes(cmd.type) || handled.includes(cmd.id)) return;
+    agent.stopToCome(cmd.id, cmd.taskId ? [cmd.taskId] : (cmd.payload && cmd.payload.taskIds) || [], cmd.type);
+  }
+
   async function handle(cmd) {
     if (!cmd || !handlers[cmd.type]) throw new Error('Unknown command ' + (cmd && cmd.type));
+    agent.stopHasCome(cmd.id);
     if (cmd.id && handled.includes(cmd.id)) return;
     try {
       await handlers[cmd.type](cmd);
@@ -123,7 +130,7 @@ function create({ cfg, store, agent, outbox, dataDir, workspace, pauser = null, 
     }
   }
 
-  return { handle, handledIds: () => handled.slice() };
+  return { handle, arrived, handledIds: () => handled.slice() };
 }
 
 module.exports = { create };

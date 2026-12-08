@@ -79,6 +79,7 @@ function claudeEnv() {
 function create({ cfg, store, tpDir, workspace, legacyWorktrees = [LEGACY_WORKTREES], clock = limits.realClock, exitWait = EXIT_WAIT_MS }) {
   const TP_DIR = tpDir;
   const runs = new Map(); // taskId -> run
+  const stopsToCome = new Map(); // command id -> {ids, reason}, see stopToCome()
   const questions = new Map(); // questionId -> { taskId, answered, answer, waiters }
   let askServer = { port: 0, secret: '' };
   // Pauses tasks on a usage limit or network loss (recovery.createPauser); without one they fail.
@@ -106,7 +107,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = [LEGACY_WORKTR
   // Checks the task's folders, branch and worktree records, and creates missing worktrees.
   // With create: false (approving a task adopted from the hub) nothing is created: records whose
   // working copy is gone are kept for their PR state only.
-  async function prepare(t, { create = true } = {}) {
+  async function prepare(t, { create = true, signal } = {}) {
     if (!validKey(t.key)) throw new Error(badKeyMessage(t.key));
     const folders = (t.folderIds || []).map((id) => store.folder(id)).filter(Boolean);
     if (!folders.length) throw new Error('This task has no folders. Connect a folder to the board first.');
@@ -144,7 +145,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = [LEGACY_WORKTR
       wt.folders = r.folders.map((f) => ({ id: f.id, name: f.name, rel: path.relative(repoRoot, f.path) }));
       if (!fs.existsSync(wt.path)) {
         if (!create) continue;
-        await git.addWorktree(repoRoot, wt.path, t.branch);
+        await git.addWorktree(repoRoot, wt.path, t.branch, { signal });
         store.log(t, 'Start', 'Created a working copy of ' + wt.label, { mono: t.branch });
       }
       await checkWorktree(wt, t.branch);
@@ -308,8 +309,10 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = [LEGACY_WORKTR
     }
 
     let mcpConfig;
+    run.prep = new AbortController();
+    for (const s of stopsToCome.values()) if (s.ids.includes(t.id)) stop(t, s.reason);
     try {
-      await prepare(t);
+      await prepare(t, { signal: run.prep.signal });
       mcpConfig = await writeMcpConfig(t);
     } catch (e) {
       if (e.git) await settle(run);
@@ -319,6 +322,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = [LEGACY_WORKTR
         return fail(t, e.message);
       }
     }
+    run.prep = null;
     if (run.stopReason) { // stopped (deleted, requeued…) while the worktree was being prepared
       runs.delete(t.id);
       run.markExited();
@@ -685,9 +689,18 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = [LEGACY_WORKTR
     if (!run) return false;
     run.stopReason = reason;
     if (run.wake) run.wake(); // a finish waiting to retry a push
+    if (run.prep && reason !== 'nudge') run.prep.abort(); // a checkout, or the wait for one
     if (run.kill) run.kill();
     return true;
   }
+
+  // A command that stops these tasks has arrived, but waits for the one before it, which may be creating a
+  // worktree (a checkout hook can hang). So that is stopped now, or as soon as it begins.
+  function stopToCome(cmdId, ids, reason) {
+    stopsToCome.set(cmdId, { ids, reason });
+    for (const id of ids) if (runs.has(id) && runs.get(id).prep) stop({ id }, reason);
+  }
+  function stopHasCome(cmdId) { stopsToCome.delete(cmdId); }
 
   // Stop the run and wait (up to KILL_WAIT_MS) until its process tree is gone.
   async function stopAndWait(t, reason) {
@@ -874,7 +887,7 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = [LEGACY_WORKTR
   return {
     setAskServer, setPauser, setLogin, runningIds, isRunning, whenExited,
     start, retry, nudge, requeue, requestChanges, approve, remove, release,
-    ask, waitAnswer, answer, finish, fail, shutdown
+    ask, waitAnswer, answer, finish, fail, shutdown, stopToCome, stopHasCome
   };
 }
 

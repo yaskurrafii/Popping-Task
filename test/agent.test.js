@@ -416,3 +416,72 @@ test('a failed PR lookup keeps the number: approve waits, then merges when GitHu
     assert.deepStrictEqual(merged, [['acme/app', 50]]);
   });
 });
+
+// ---------- a checkout hook that hangs ----------
+
+// Returns {started, remove}: how many hooks have started, and a function that removes the hook.
+function hangingHook() {
+  const log = path.join(base, 'hook.log');
+  const hook = path.join(repoDir(), '.git', 'hooks', 'post-checkout');
+  fs.mkdirSync(path.dirname(hook), { recursive: true });
+  fs.writeFileSync(hook, '#!/bin/sh\necho x >> "' + log.split(path.sep).join('/') + '"\nsleep 60\n', { mode: 0o755 });
+  return { started: () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').length : 0), remove: () => fs.rmSync(hook) };
+}
+const del = (t) => hub.fetchJson('/api/tasks/' + t.id, { method: 'DELETE', cookie });
+const DONE = [init, result('Done'), { exit: 0 }];
+
+test('a checkout hook that hangs holds up no delete or approve, and its task can be requeued, started again and deleted', async () => {
+  writeScript(DONE);
+  const [idle, ready] = [await newTask('Idle'), await newTask('Ready')];
+  await until(() => idle.status === 'review' && ready.status === 'review');
+  const hook = hangingHook();
+  const t = await newTask('Hangs');
+  await until(() => t.status === 'doing' && hook.started() === 1);
+  await del(idle);
+  await action(ready, 'approve');
+  await until(() => !runner.store.task(idle.id) && ready.status === 'done');
+  assert.ok(runner.agent.isRunning(t.id));
+
+  const statuses = [];
+  const onChange = () => statuses.push(t.status);
+  hub.store.bus.on('change', onChange);
+  assert.strictEqual((await action(t, 'requeue')).status, 200);
+  await until(() => t.status === 'queue');
+  hub.store.bus.off('change', onChange);
+  assert.ok(!statuses.includes('failed'));
+  assert.ok(!t.error && t.hold);
+  hook.remove();
+  assert.strictEqual((await action(t, 'start')).status, 200);
+  await until(() => t.status === 'review');
+
+  const again = hangingHook();
+  const before = again.started();
+  const last = await newTask('Deleted');
+  await until(() => last.status === 'doing' && again.started() === before + 1);
+  await del(last);
+  await until(() => runner.store.isDeleted(last.id));
+  assert.ok(!fs.existsSync(path.join(base, 'runner', '.taskpilot', 'worktrees', last.key)));
+});
+
+for (const type of ['delete', 'release']) {
+  test('run and ' + type + ' that arrive together: the ' + type + ' does not wait for the checkout hook', async () => {
+    hangingHook();
+    const task = { id: 't_x', key: 'T-7', title: 'Job', folderIds: ['f_1'], folders: [{ id: 'f_1', name: 'app', path: repoDir() }] };
+    hub.store.db.commands[device.id] = [{ id: 'c_run', type: 'run', taskId: 't_x', payload: { task } }];
+    devices.enqueue(device.id, type === 'delete' ? { type, taskId: 't_x', payload: { task } } : { type, payload: { taskIds: ['t_x'] } });
+    await until(() => !hub.store.db.commands[device.id].length);
+    assert.ok(!runner.agent.isRunning('t_x'));
+    if (type === 'delete') assert.ok(runner.store.isDeleted('t_x'));
+    else assert.ok(runner.store.task('t_x').released);
+  });
+}
+
+test('stop with a hanging checkout and a task that waits for its turn: the second checkout never runs', async () => {
+  const hook = hangingHook();
+  const [one, two] = [await newTask('One'), await newTask('Two')];
+  await until(() => one.status === 'doing' && two.status === 'doing' && hook.started() === 1);
+  await runner.stop();
+  assert.strictEqual(hook.started(), 1);
+  assert.ok(!fs.existsSync(path.join(base, 'runner', '.taskpilot', 'worktrees', one.key, 'app')));
+  assert.ok(!fs.existsSync(path.join(base, 'runner', '.taskpilot', 'worktrees', two.key, 'app')));
+});

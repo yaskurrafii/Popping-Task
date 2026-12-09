@@ -100,11 +100,14 @@ function inTurn(key, signal, add) {
 }
 
 // When aborted, or after `limit` ms, git and its hooks are killed and what they made is removed.
-// A new branch starts at `startPoint` (default: the repo's HEAD).
+// A new branch starts at `startPoint` (default: the repo's HEAD). It may be an async function that returns
+// one: it runs in the repo's turn, before the add and outside its time limit (to fetch, for example).
 async function addWorktree(repoRoot, wtPath, branch, { signal, limit = ADD_LIMIT_MS, startPoint } = {}) {
   // Not the root: a linked worktree has its own, and shares the list with its repo.
   const common = fs.realpathSync.native(path.resolve(repoRoot, await git(['rev-parse', '--git-common-dir'], repoRoot)));
   return inTurn(common.toLowerCase(), signal, async () => {
+    if (typeof startPoint === 'function') startPoint = await startPoint();
+    if (signal && signal.aborted) throw new Error('git worktree was stopped');
     const stop = new AbortController();
     const onAbort = () => stop.abort();
     if (signal) signal.addEventListener('abort', onAbort);

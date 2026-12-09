@@ -21,6 +21,8 @@ const NUDGE_MESSAGE =
   'You have not reported any progress for a while. If a command is hanging, stop waiting on it and try another way. ' +
   'Say in one sentence what you were doing, then continue the task.';
 const KILL_WAIT_MS = 10000;
+// How long a fork sync may wait for GitHub (tests make it shorter).
+const timing = { forkSyncMs: 30000 };
 const EXIT_WAIT_MS = 10000;
 // Task keys come from the hub ('T-' + number) and are used in file paths, so nothing else is accepted.
 const KEY_RE = /^T-\d+$/;
@@ -163,22 +165,39 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = [LEGACY_WORKTR
     return folders.some((f) => f && f.github && (f.github.login || '') === (cfg.githubLogin || '')) ? tok : undefined;
   }
 
-  // A fork added through GitHub gets its default branch synced with the original and fetched before a new
-  // working copy is made. Returns where the task branch starts ('' for the repo's HEAD). Never fails the task.
+  // A fork added through GitHub gets its default branch synced with the original before a new working copy is
+  // made. Returns addWorktree's start point: undefined (the repo's HEAD), or a function that fetches and
+  // fast-forwards in the repo's turn. Never fails the task; a stop ends the wait for GitHub at once.
   async function updateFork(t, repoRoot, r, signal) {
-    const f = r.folders.find((x) => x.github && x.github.fork && gitToken([x]));
-    if (!f) return '';
+    const forks = r.folders.filter((x) => x.github && x.github.fork);
+    if (!forks.length) return undefined;
+    const f = forks.find((x) => gitToken([x]));
+    const cannot = (why) => store.log(t, 'Start', 'Could not update the fork from ' + (f || forks[0]).github.fork + ': ' + why);
+    if (!f) {
+      cannot('log in with GitHub on this device to keep it up to date');
+      return undefined;
+    }
     const token = gitToken([f]);
     const base = r.info.defaultBranch;
+    const ms = timing.forkSyncMs;
+    const late = AbortSignal.timeout(ms);
     try {
-      await github.syncFork(r.info.slug, base);
-      await git.fetch(repoRoot, 'origin', { token, signal });
+      await github.syncFork(r.info.slug, base, signal ? AbortSignal.any([signal, late]) : late);
     } catch (e) {
       if (signal && signal.aborted) throw e;
-      store.log(t, 'Start', 'Could not update the fork from ' + f.github.fork + ': ' + e.message);
-      return '';
+      cannot(late.aborted ? 'GitHub did not answer within ' + (ms >= 1000 ? Math.round(ms / 1000) + ' seconds' : ms + ' ms') : e.message);
+      return undefined;
     }
-    return (await git.fastForward(repoRoot, base, signal)) ? '' : 'origin/' + base;
+    return async () => {
+      try {
+        await git.fetch(repoRoot, 'origin', { token, signal });
+      } catch (e) {
+        if (signal && signal.aborted) throw e;
+        cannot(e.message);
+        return undefined;
+      }
+      return (await git.fastForward(repoRoot, base, signal)) ? undefined : 'origin/' + base;
+    };
   }
 
   function real(p) {
@@ -919,4 +938,4 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = [LEGACY_WORKTR
   };
 }
 
-module.exports = { create, LEGACY_WORKTREES, claudeEnv, validKey, badKeyMessage, DEFAULT_TOOLS, BLOCKED_TOOLS };
+module.exports = { create, timing, LEGACY_WORKTREES, claudeEnv, validKey, badKeyMessage, DEFAULT_TOOLS, BLOCKED_TOOLS };

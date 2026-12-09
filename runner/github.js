@@ -128,8 +128,8 @@ async function fork(slug, opts) {
 }
 
 // Brings the fork's branch up to date with its parent. Throws GitHub's message (409: conflicts, 422: no parent).
-async function syncFork(slug, branch) {
-  await call('POST', '/repos/' + slug + '/merge-upstream', { branch });
+async function syncFork(slug, branch, signal) {
+  await call('POST', '/repos/' + slug + '/merge-upstream', { branch }, signal);
 }
 
 module.exports = { configure, token, tokenSource, webBase, user, getRepo, listRepos, fork, syncFork, createPR, getPR, mergePR };

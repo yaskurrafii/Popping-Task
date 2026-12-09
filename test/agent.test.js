@@ -593,13 +593,72 @@ test('a folder not added through GitHub: no sync, and git pushes without the tok
   });
 });
 
-test('a folder added through GitHub by another login: no sync, and git pushes without the token', async () => {
+const LOG_IN_LINE = 'Could not update the fork from acme/app: log in with GitHub on this device to keep it up to date';
+const forkLines = (t) => texts(t).filter((x) => /^Could not update the fork/.test(x));
+
+test('a fork added through GitHub by another login: no sync, one line asking to log in, and git pushes without the token', async () => {
   writeScript(CHANGE);
   await withGithubFolder({ login: 'other', fork: 'acme/app' }, async ({ syncs, header }) => {
     const t = await newTask('Other');
     await until(() => t.status === 'review' || t.status === 'failed');
     assert.strictEqual(t.status, 'review', t.error);
     assert.deepStrictEqual(syncs(), []);
+    assert.deepStrictEqual(forkLines(t), [LOG_IN_LINE]);
     assert.strictEqual(header(), 'none');
+  });
+});
+
+test('a fork while logged out of GitHub: no sync, one line asking to log in', async () => {
+  writeScript(CHANGE);
+  const env = process.env.GITHUB_TOKEN;
+  delete process.env.GITHUB_TOKEN;
+  try {
+    await withGithubFolder({ login: 'me', fork: 'acme/app' }, async ({ syncs, header }) => {
+      runner.cfg.githubToken = '';
+      const t = await newTask('Logged out');
+      await until(() => t.status === 'review' || t.status === 'failed');
+      assert.strictEqual(t.status, 'review', t.error);
+      assert.deepStrictEqual(syncs(), []);
+      assert.deepStrictEqual(forkLines(t), [LOG_IN_LINE]);
+      assert.strictEqual(header(), 'none');
+    });
+  } finally {
+    if (env !== undefined) process.env.GITHUB_TOKEN = env;
+  }
+});
+
+const agentLib = require('../runner/agent');
+
+test('a fork sync GitHub does not answer: after the time limit the task goes on, with one line saying so', async () => {
+  writeScript(CHANGE);
+  const saved = agentLib.timing.forkSyncMs;
+  agentLib.timing.forkSyncMs = 300;
+  try {
+    await withGithubFolder({ login: 'me', fork: 'acme/app' }, async ({ fake, first, syncs }) => {
+      fake.state.mergeUpstream = { hang: true };
+      const t = await newTask('Hangs');
+      await until(() => t.status === 'review' || t.status === 'failed');
+      assert.strictEqual(t.status, 'review', t.error);
+      assert.strictEqual(syncs().length, 1);
+      assert.deepStrictEqual(forkLines(t), ['Could not update the fork from acme/app: GitHub did not answer within 300 ms']);
+      assert.strictEqual(git(repoDir(), 'rev-parse', t.branch + '~1'), first);
+    });
+  } finally {
+    agentLib.timing.forkSyncMs = saved;
+  }
+});
+
+test('a task deleted while GitHub does not answer its fork sync ends at once, with no working copy', async () => {
+  writeScript(CHANGE);
+  await withGithubFolder({ login: 'me', fork: 'acme/app' }, async ({ fake, syncs }) => {
+    fake.state.mergeUpstream = { hang: true };
+    const t = await newTask('Deleted');
+    await until(() => t.status === 'doing' && syncs().length === 1);
+    const at = Date.now();
+    await del(t);
+    await until(() => !runner.store.task(t.id) && !runner.agent.isRunning(t.id), 5000);
+    assert.ok(Date.now() - at < 5000);
+    assert.ok(!fs.existsSync(path.join(base, 'runner', '.taskpilot', 'worktrees', t.key, 'app')));
+    assert.strictEqual(git(repoDir(), 'worktree', 'list').split('\n').length, 1);
   });
 });

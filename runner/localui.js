@@ -15,9 +15,10 @@ const SETUP_PAGE = path.join(__dirname, 'ui', 'setup.html');
 const DEFAULT_HUB = 'http://localhost:4321';
 const MAX_BODY = 1e6;
 const REMOVED = 'This device was removed from the hub. Connect it again to continue.';
+const EXPIRED = 'GitHub login expired. Log in again.';
+const GITHUB_UNREACHABLE = 'Could not reach GitHub. Check the connection and try again.';
 // The paths the hub's API uses. No dots and no percent-encoding, so the hub cannot read one as
 // something outside /api/.
-const EXPIRED = 'GitHub login expired. Log in again.';
 const API_PATH = /^\/api(\/[\w-]+)+$/;
 
 // Headers that belong to one connection, not to the forwarded message.
@@ -185,7 +186,7 @@ async function create({ port, webDir, getConfig, onPair, onRejected, picker, git
   }
 
   // The folder dialog and GitHub. Answers 404 until the device is paired, like the rest of the page.
-  // An error without a status or a known cause is reported as a generic one: it may carry a token.
+  // An error without a status is reported as a generic one: it may carry a token.
   async function local(req, res, p, url) {
     const cfg = getConfig();
     const route = req.method + ' ' + p;
@@ -210,7 +211,9 @@ async function create({ port, webDir, getConfig, onPair, onRejected, picker, git
         throw new HttpError(401, EXPIRED);
       }
       if (e.status) throw e;
-      if (/not set up/.test(e.message)) throw new HttpError(400, e.message);
+      if (route === 'GET /local/github/repos') {
+        throw new HttpError(502, e.githubStatus ? 'GitHub answered: ' + e.message.replace(/^GitHub [0-9]+: /, '') : GITHUB_UNREACHABLE);
+      }
       throw e;
     }
   }

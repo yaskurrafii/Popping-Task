@@ -1,6 +1,7 @@
 'use strict';
 const { test, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert');
+const http = require('http');
 const { startFakeGithub } = require('./fakegithub');
 const github = require('../runner/github');
 const ghlogin = require('../runner/ghlogin');
@@ -160,4 +161,18 @@ test('status reports the env token source without a login', () => {
   assert.strictEqual(s.source, 'env');
   assert.strictEqual(s.login, '');
   assert.strictEqual(s.clientId, true);
+});
+
+test('start() tags its errors with a status the page can show', async () => {
+  const dead = http.createServer(() => {});
+  await new Promise((r) => dead.listen(0, '127.0.0.1', r));
+  const port = dead.address().port;
+  await new Promise((r) => dead.close(r)); // nothing listens on this port now
+  const c = { githubClientId: 'cid', githubWeb: 'http://127.0.0.1:' + port };
+  github.configure(c);
+  const l = ghlogin.create({ cfg: c, save() {} });
+  await assert.rejects(l.start(), { status: 502, message: 'Could not reach GitHub. Check the connection and try again.' });
+  const none = ghlogin.create({ cfg: {}, save() {} });
+  github.configure({});
+  await assert.rejects(none.start(), { status: 400, message: 'GitHub login is not set up on this device' });
 });

@@ -7,6 +7,7 @@ const { realClock } = require('./limits');
 const GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
 const SCOPE = 'repo read:org';
 const EXPIRED = 'GitHub login expired. Try again.';
+const UNREACHABLE = 'Could not reach GitHub. Check the connection and try again.';
 const CANCELLED = 'GitHub login was cancelled.';
 
 // `save` writes the runner config after githubToken/githubLogin change.
@@ -18,16 +19,24 @@ function create({ cfg, save, clock = realClock }) {
 
   const clientId = () => String(cfg.githubClientId || app.clientId || '').trim();
 
+  // Errors here carry a status and a message the local page shows as they are.
+  const failure = (status, message) => Object.assign(new Error(message), { status });
+
   async function post(path, params) {
-    const res = await fetch(github.webBase() + path, {
-      method: 'POST',
-      headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'User-Agent': 'taskpilot' },
-      body: JSON.stringify(params)
-    });
-    const text = await res.text();
+    let res, text;
+    try {
+      res = await fetch(github.webBase() + path, {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'User-Agent': 'taskpilot' },
+        body: JSON.stringify(params)
+      });
+      text = await res.text();
+    } catch (e) {
+      throw failure(502, UNREACHABLE);
+    }
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch (e) { /* not JSON */ }
-    if (!data) throw new Error('GitHub answered ' + res.status);
+    if (!data) throw failure(502, 'GitHub answered ' + res.status);
     return data;
   }
 
@@ -76,7 +85,7 @@ function create({ cfg, save, clock = realClock }) {
   const view = (p) => ({ userCode: p.userCode, verificationUri: p.verificationUri, expiresAt: p.expiresAt });
 
   function start() {
-    if (!clientId()) return Promise.reject(new Error('GitHub login is not set up on this device'));
+    if (!clientId()) return Promise.reject(failure(400, 'GitHub login is not set up on this device'));
     if (pending) return Promise.resolve(view(pending));
     if (starting) return starting;
     const id = ++seq;
@@ -84,8 +93,8 @@ function create({ cfg, save, clock = realClock }) {
     starting = (async () => {
       let d;
       try { d = await post('/login/device/code', { client_id: clientId(), scope: SCOPE }); } finally { starting = null; }
-      if (!d.device_code || !d.user_code) throw new Error('GitHub did not start the login' + (d.error ? ': ' + d.error : ''));
-      if (id !== seq) throw new Error('GitHub login was cancelled.');
+      if (!d.device_code || !d.user_code) throw failure(502, 'GitHub did not start the login' + (d.error ? ': ' + d.error : ''));
+      if (id !== seq) throw failure(409, 'GitHub login was cancelled.');
       const p = {
         userCode: d.user_code,
         verificationUri: d.verification_uri,

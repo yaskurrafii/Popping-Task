@@ -41,6 +41,7 @@ async function call(method, url, body, signal, tok) {
   if (!res.ok) {
     const detail = data && data.errors && data.errors[0] && (data.errors[0].message || data.errors[0].code);
     const err = new Error('GitHub ' + res.status + ': ' + ((data && data.message) || 'request failed') + (detail ? ' (' + detail + ')' : ''));
+    err.githubStatus = res.status;
     if (res.status === 401) err.unauthorized = true;
     throw err;
   }

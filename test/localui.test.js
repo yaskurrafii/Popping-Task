@@ -552,7 +552,7 @@ function fakeLocal(over = {}) {
   const status = { login: 'octo', source: 'device', pending: null, error: '', clientId: 'cid' };
   return {
     calls,
-    picker: { pick: async (dir) => { calls.push(['pick', dir]); return 'C:\picked'; }, busy: () => false },
+    picker: { pick: async (dir) => { calls.push(['pick', dir]); return 'C:\\picked'; }, busy: () => false },
     githubLogin: {
       status: () => status,
       start: async () => { calls.push(['start']); return { userCode: 'AB-12', verificationUri: 'https://x/device', expiresAt: 5 }; },
@@ -565,10 +565,10 @@ function fakeLocal(over = {}) {
 
 test('local routes: folder dialog and GitHub answers', async () => {
   const fake = fakeLocal();
-  const cfg = { hubUrl: 'http://h', token: 't', allowedRoots: ['C:\repos', 'D:\other'] };
+  const cfg = { hubUrl: 'http://h', token: 't', allowedRoots: ['C:\\repos', 'D:\\other'] };
   const ui = await startUi(cfg, { picker: fake.picker, githubLogin: fake.githubLogin, listRepos: fake.listRepos });
-  assert.deepStrictEqual((await sendJson(ui, '/local/pick-folder', undefined)).json, { path: 'C:\picked' });
-  assert.deepStrictEqual(fake.calls.shift(), ['pick', 'C:\repos']);
+  assert.deepStrictEqual((await sendJson(ui, '/local/pick-folder', undefined)).json, { path: 'C:\\picked' });
+  assert.deepStrictEqual(fake.calls.shift(), ['pick', 'C:\\repos']);
   assert.strictEqual((await raw(ui, '/local/github')).json.login, 'octo');
   const login = await sendJson(ui, '/local/github/login', undefined);
   assert.deepStrictEqual(login.json, { userCode: 'AB-12', verificationUri: 'https://x/device', expiresAt: 5 });
@@ -584,23 +584,23 @@ test('local routes: a null pick, a busy dialog, and errors', async () => {
   const busy = Object.assign(new Error('The folder dialog is already open'), { status: 409 });
   const fake = fakeLocal({
     picker: { pick: async () => { throw busy; }, busy: () => true },
-    githubLogin: { status: () => ({}), start: async () => { throw new Error('GitHub login is not set up on this device'); }, logout() {} }
+    githubLogin: { status: () => ({}), start: async () => { throw Object.assign(new Error('GitHub login is not set up on this device'), { status: 400 }); }, logout() {} }
   });
-  const ui = await startUi({ token: 't', allowedRoots: ['C:\repos'] }, { picker: fake.picker, githubLogin: fake.githubLogin, listRepos: async () => { throw new Error('boom secret-token'); } });
+  const ui = await startUi({ token: 't', allowedRoots: ['C:\\repos'] }, { picker: fake.picker, githubLogin: fake.githubLogin, listRepos: async () => { throw new Error('boom secret-token'); } });
   let res = await sendJson(ui, '/local/pick-folder', undefined);
   assert.deepStrictEqual([res.status, res.json], [409, { error: 'The folder dialog is already open' }]);
   res = await sendJson(ui, '/local/github/login', undefined);
   assert.deepStrictEqual([res.status, res.json], [400, { error: 'GitHub login is not set up on this device' }]);
   res = await raw(ui, '/local/github/repos');
-  assert.strictEqual(res.status, 500);
+  assert.strictEqual(res.status, 502);
   assert.ok(!res.text.includes('secret-token'));
-  const nul = await startUi({ token: 't', allowedRoots: ['C:\repos'] }, { picker: { pick: async () => null }, githubLogin: fake.githubLogin, listRepos: async () => [] });
+  const nul = await startUi({ token: 't', allowedRoots: ['C:\\repos'] }, { picker: { pick: async () => null }, githubLogin: fake.githubLogin, listRepos: async () => [] });
   assert.deepStrictEqual((await sendJson(nul, '/local/pick-folder', undefined)).json, { path: null });
 });
 
 test('local routes: repos 401 logs out and answers 401', async () => {
   const fake = fakeLocal({ listRepos: async () => { throw Object.assign(new Error('Bad credentials'), { unauthorized: true }); } });
-  const ui = await startUi({ token: 't', allowedRoots: ['C:\repos'] }, { picker: fake.picker, githubLogin: fake.githubLogin, listRepos: fake.listRepos });
+  const ui = await startUi({ token: 't', allowedRoots: ['C:\\repos'] }, { picker: fake.picker, githubLogin: fake.githubLogin, listRepos: fake.listRepos });
   const res = await raw(ui, '/local/github/repos?q=x');
   assert.deepStrictEqual([res.status, res.json], [401, { error: 'GitHub login expired. Log in again.' }]);
   assert.deepStrictEqual(fake.calls.slice(-1)[0], ['logout', 'GitHub login expired. Log in again.']);
@@ -609,7 +609,7 @@ test('local routes: repos 401 logs out and answers 401', async () => {
 test('local routes: POST refuses a foreign Origin, GET pick-folder is 404, unpaired is 404', async () => {
   const fake = fakeLocal();
   const opts = { picker: fake.picker, githubLogin: fake.githubLogin, listRepos: fake.listRepos };
-  const cfg = { token: 't', allowedRoots: ['C:\repos'] };
+  const cfg = { token: 't', allowedRoots: ['C:\\repos'] };
   const ui = await startUi(cfg, opts);
   for (const p of ['/local/pick-folder', '/local/github/login', '/local/github/logout']) {
     const res = await sendJson(ui, p, undefined, { headers: { Origin: 'http://evil.example' } });
@@ -621,4 +621,19 @@ test('local routes: POST refuses a foreign Origin, GET pick-folder is 404, unpai
   for (const p of ['/local/pick-folder', '/local/github/login', '/local/github/logout']) assert.strictEqual((await sendJson(ui, p, undefined)).status, 404, p);
   for (const p of ['/local/github', '/local/github/repos']) assert.strictEqual((await raw(ui, p)).status, 404, p);
   assert.strictEqual(fake.calls.length, 0);
+});
+
+test('local routes: GitHub errors reach the page', async () => {
+  const net = fakeLocal({ githubLogin: { status: () => ({}), start: async () => { throw Object.assign(new Error('Could not reach GitHub. Check the connection and try again.'), { status: 502 }); }, logout() {} } });
+  const ui = await startUi({ token: 't', allowedRoots: ['C:\repos'] }, { picker: net.picker, githubLogin: net.githubLogin, listRepos: async () => { throw new TypeError('fetch failed'); } });
+  let res = await sendJson(ui, '/local/github/login', undefined);
+  assert.deepStrictEqual([res.status, res.json], [502, { error: 'Could not reach GitHub. Check the connection and try again.' }]);
+  res = await raw(ui, '/local/github/repos');
+  assert.deepStrictEqual([res.status, res.json], [502, { error: 'Could not reach GitHub. Check the connection and try again.' }]);
+  const limited = await startUi({ token: 't' }, {
+    picker: net.picker, githubLogin: net.githubLogin,
+    listRepos: async () => { throw Object.assign(new Error('GitHub 403: API rate limit exceeded'), { githubStatus: 403 }); }
+  });
+  res = await raw(limited, '/local/github/repos');
+  assert.deepStrictEqual([res.status, res.json], [502, { error: 'GitHub answered: API rate limit exceeded' }]);
 });

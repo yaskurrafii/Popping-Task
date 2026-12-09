@@ -5,7 +5,7 @@ const $ = (sel) => document.querySelector(sel);
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 const ICON = {
-  folder: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#2F5BEA" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+  folder: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" style="color:var(--blue)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
   x: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>',
   plus: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
   list: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>',
@@ -14,35 +14,36 @@ const ICON = {
   check: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5 9-10"/></svg>'
 };
 
-const AVATARS = [['#E4EAFC', '#1C3A9E'], ['#FBEBDF', '#8A3B10'], ['#E3F3E8', '#1D6B3A'], ['#F1E6F7', '#6A2C8A'], ['#E7E7E3', '#16181D']];
+// Colours are CSS variables (web/app.css) so the light and dark themes both apply to inline styles.
+const AVATARS = [['var(--chip-blue-bg)', 'var(--blue-ink)'], ['var(--orange-bg)', 'var(--orange-ink)'], ['var(--green-bg)', 'var(--green-ink)'], ['var(--chip-purple-bg)', 'var(--purple-ink)'], ['var(--chip-grey-bg)', 'var(--ink)']];
 const COLUMNS = [
-  { key: 'queue', label: 'Queued', short: 'Queued', dot: '#8A8E96' },
-  { key: 'doing', label: 'Agent working', short: 'Working', dot: '#2F5BEA' },
+  { key: 'queue', label: 'Queued', short: 'Queued', dot: 'var(--grey-mid)' },
+  { key: 'doing', label: 'Agent working', short: 'Working', dot: 'var(--blue)' },
   // Purple = "your turn" (same as questions); orange stays reserved for "may be stuck".
-  { key: 'review', label: 'Needs your review', short: 'Review', dot: '#8E4FB0' },
-  { key: 'done', label: 'Done', short: 'Done', dot: '#23894A' }
+  { key: 'review', label: 'Needs your review', short: 'Review', dot: 'var(--purple)' },
+  { key: 'done', label: 'Done', short: 'Done', dot: 'var(--green)' }
 ];
 const STATUS = {
-  queue: ['Queued', '#EFEFEA', '#3E424A'],
-  doing: ['Agent working', '#E4EAFC', '#1C3A9E'],
-  failed: ['Stopped', '#FCEFEC', '#A3321A'],
-  paused: ['Paused', '#FBF1D9', '#7A4F0A'],
-  review: ['Needs your review', '#F1E6F7', '#6A2C8A'],
-  done: ['Done', '#E3F3E8', '#1D6B3A']
+  queue: ['Queued', 'var(--chip-neutral-bg)', 'var(--ink-2)'],
+  doing: ['Agent working', 'var(--chip-blue-bg)', 'var(--blue-ink)'],
+  failed: ['Stopped', 'var(--red-box)', 'var(--red-ink)'],
+  paused: ['Paused', 'var(--amber-bg)', 'var(--amber-ink)'],
+  review: ['Needs your review', 'var(--chip-purple-bg)', 'var(--purple-ink)'],
+  done: ['Done', 'var(--green-bg)', 'var(--green-ink)']
 };
 const KIND = {
-  Start: ['#E7E7E3', '#16181D', '#8A8E96'],
-  Read: ['#EFEFEA', '#3E424A', '#8A8E96'],
-  Think: ['#E4F1F1', '#1F5C5C', '#2E8A8A'],
-  Plan: ['#E4F1F1', '#1F5C5C', '#2E8A8A'],
-  Ask: ['#F1E6F7', '#6A2C8A', '#8E4FB0'],
-  Edit: ['#E4EAFC', '#1C3A9E', '#2F5BEA'],
-  Run: ['#FBEBDF', '#8A3B10', '#C2581F'],
-  Result: ['#E3F3E8', '#1D6B3A', '#23894A'],
-  PR: ['#E3F3E8', '#1D6B3A', '#23894A'],
-  Merged: ['#E3F3E8', '#1D6B3A', '#23894A'],
-  Error: ['#FCEFEC', '#A3321A', '#A3321A'],
-  You: ['#16181D', '#FFFFFF', '#16181D']
+  Start: ['var(--chip-grey-bg)', 'var(--ink)', 'var(--grey-mid)'],
+  Read: ['var(--chip-neutral-bg)', 'var(--ink-2)', 'var(--grey-mid)'],
+  Think: ['var(--chip-teal-bg)', 'var(--teal-ink)', 'var(--teal)'],
+  Plan: ['var(--chip-teal-bg)', 'var(--teal-ink)', 'var(--teal)'],
+  Ask: ['var(--chip-purple-bg)', 'var(--purple-ink)', 'var(--purple)'],
+  Edit: ['var(--chip-blue-bg)', 'var(--blue-ink)', 'var(--blue)'],
+  Run: ['var(--orange-bg)', 'var(--orange-ink)', 'var(--orange)'],
+  Result: ['var(--green-bg)', 'var(--green-ink)', 'var(--green)'],
+  PR: ['var(--green-bg)', 'var(--green-ink)', 'var(--green)'],
+  Merged: ['var(--green-bg)', 'var(--green-ink)', 'var(--green)'],
+  Error: ['var(--red-box)', 'var(--red-ink)', 'var(--red-ink)'],
+  You: ['var(--ink)', 'var(--on-ink)', 'var(--ink)']
 };
 const MODELS = [['default', 'Default'], ['opus', 'Opus'], ['sonnet', 'Sonnet']];
 
@@ -251,8 +252,8 @@ function renderHeader() {
   const paused = S.tasks.filter((t) => t.status === 'paused').length;
   let html = '';
   if (asks) html += '<span class="badge purple">' + ICON.q + asks + (asks === 1 ? ' question' : ' questions') + ' waiting for you</span>';
-  html += '<span class="badge green"><span class="dot' + (live ? ' live' : '') + '" style="background:#23894A"></span>' + live + (live === 1 ? ' agent' : ' agents') + ' working</span>';
-  if (stuck) html += '<span class="badge orange"><span class="dot" style="background:#C2581F"></span>' + stuck + ' may be stuck</span>';
+  html += '<span class="badge green"><span class="dot' + (live ? ' live' : '') + '" style="background:var(--green)"></span>' + live + (live === 1 ? ' agent' : ' agents') + ' working</span>';
+  if (stuck) html += '<span class="badge orange"><span class="dot" style="background:var(--orange)"></span>' + stuck + ' may be stuck</span>';
   if (paused) html += '<span class="badge amber">' + ICON.warn + paused + ' paused</span>';
   if (review) html += '<span class="badge grey">' + review + ' to review</span>';
   setHtml($('#header-badges'), html);
@@ -413,7 +414,7 @@ function card(t) {
     box = '<span class="mini ask-box"><span class="mini-head"><span class="mini-title ask-c">' + ICON.q + 'Needs your answer</span><span class="small">' + ago(t.question.at) + '</span></span>' +
       '<span class="mini-text">' + esc(t.question.text) + '</span><span class="mini-title ask-c" style="font-weight:600">Agent paused · click to answer</span></span>';
   } else if (h === 'live' || h === 'starting') {
-    box = '<span class="mini live-box"><span class="mini-head"><span class="mini-title green-c"><span class="dot live" style="width:7px;height:7px;background:#23894A"></span>' +
+    box = '<span class="mini live-box"><span class="mini-head"><span class="mini-title green-c"><span class="dot live" style="width:7px;height:7px;background:var(--green)"></span>' +
       (h === 'starting' ? 'Starting…' : 'Live · step ' + t.log.length) + '</span><span class="small">' + ago(t.lastActivityAt) + '</span></span>' +
       (last ? '<span class="mini-text">' + esc(last.text) + '</span>' + (last.mono ? '<span class="mini-mono">' + esc(last.mono) + '</span>' : '') : '') +
       '<span class="bar"><span style="width:' + pct(t) + '%"></span></span></span>';
@@ -746,7 +747,7 @@ function renderTaskModal() {
   let box = '';
   const runFor = t.startedAt ? dur(secs(t.startedAt)) : '';
   if (h === 'live' || h === 'starting') {
-    box = '<div class="box live-b"><div class="box-head"><span class="box-title green-c"><span class="dot live" style="width:9px;height:9px;background:#23894A"></span>' +
+    box = '<div class="box live-b"><div class="box-head"><span class="box-title green-c"><span class="dot live" style="width:9px;height:9px;background:var(--green)"></span>' +
       (h === 'starting' ? 'Agent is starting' : 'Agent is active') + '</span><span class="small">Last update ' + ago(t.lastActivityAt) + ' · running ' + runFor + '</span></div>' +
       (last ? '<div><div class="now-label">Right now</div><div class="now-text">' + esc(last.text) + '</div>' + (last.mono ? '<div class="mono">' + esc(last.mono) + '</div>' : '') + '</div>' : '') +
       '<div class="progress-row"><span class="bar"><span style="width:' + pct(t) + '%"></span></span><span class="small green-c" style="font-weight:600">' + pct(t) + '%</span></div></div>';
@@ -886,7 +887,7 @@ function renderDevices() {
   const list = S.devices || [];
   setHtml($('#device-list'), list.length ? list.map((d) => {
     const lim = limitActive(d);
-    return '<div class="device-row"><span class="dot" style="background:' + (d.online ? '#23894A' : '#8A8E96') + '" aria-hidden="true"></span>' +
+    return '<div class="device-row"><span class="dot" style="background:' + (d.online ? 'var(--green)' : 'var(--grey-mid)') + '" aria-hidden="true"></span>' +
       '<div class="device-info"><b>' + esc(d.name) + '</b><span class="small muted">' + (d.online ? 'Online' : esc(offlineText(d))) +
       ' · ' + d.running + ' running' + (d.claudeOk === false ? ' · Claude is not available on this device' : '') + '</span>' +
       (lim ? '<span class="small amber-c">Claude limit reached' + (limitTime(d) ? ', resumes ' + limitTime(d) : ', checking again soon') + '</span>' : '') + '</div>' +
@@ -956,6 +957,7 @@ function hideLogin() {
 }
 
 const actions = {
+  'toggle-theme': () => setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'),
   'toggle-menu': () => setMenu(!ui.menu),
   'pick-tab': (el) => { ui.tab = el.dataset.id; storageSet('tp.tab', ui.tab); renderColumns(); },
   'pick-board': (el) => { setMenu(false); openBoard(el.dataset.id); storageSet('tp.board', ui.board); renderAll(); },
@@ -1097,6 +1099,23 @@ const actions = {
     run(async () => { await api('DELETE', '/api/tasks/' + t.id); closeTask(); }, $('#tm-error'));
   }
 };
+
+// Light is the default; dark only when chosen here. index.html applies the stored choice before first paint.
+const THEME_COLOR = { light: '#16181D', dark: '#0F1115' };
+function setTheme(theme, save = true) {
+  const dark = theme === 'dark';
+  if (dark) document.documentElement.dataset.theme = 'dark'; else delete document.documentElement.dataset.theme;
+  const btn = $('#theme-btn');
+  if (btn) {
+    btn.setAttribute('aria-pressed', String(dark));
+  }
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.content = THEME_COLOR[dark ? 'dark' : 'light'];
+  if (save) storageSet('tp.theme', dark ? 'dark' : 'light');
+}
+setTheme(storageGet('tp.theme'), false);
+// Another open tab switched theme: follow it.
+window.addEventListener('storage', (e) => { if (e.key === 'tp.theme') setTheme(e.newValue, false); });
 
 function setMenu(open) {
   ui.menu = open;

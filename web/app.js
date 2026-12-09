@@ -64,7 +64,10 @@ const ui = {
   addIds: null,          // Add device is open: the device ids from when it was opened
   pair: null,            // {code, expiresAt} of the last pairing code
   passwordSet: false,
-  local: false           // this is the page of a device app, which needs no login
+  local: false,          // this is the page of a device app, which needs no login
+  // "From GitHub" in New board (device page only): status of GET /local/github, the repo list, and the
+  // slug being added. timer polls while a login waits; seq drops repo answers that came too late.
+  gh: { status: null, repos: null, listError: '', error: '', signedOut: false, adding: null, timer: null, search: null, seq: 0 }
 };
 let es = null;           // the SSE connection
 let connectNo = 0;       // counts connect() calls: an older one still waiting gives up
@@ -184,7 +187,7 @@ async function api(method, url, body) {
   else if (login) showLogin();
   // Without a message of its own, 502 to 504 come from a proxy in front of a hub that is down.
   const message = data.error || (res.status >= 502 && res.status <= 504 ? NO_HUB : 'Request failed (' + res.status + ')');
-  if (!res.ok) throw Object.assign(new Error(message), { login });
+  if (!res.ok) throw Object.assign(new Error(message), { login, status: res.status });
   return data;
 }
 
@@ -328,6 +331,7 @@ function renderMain() {
   for (const id of ['folder-panel-btn', 'rename-board-btn', 'delete-board-btn']) $('#' + id).hidden = !manage;
   $('#folder-panel').hidden = !manage || !ui.folderPanel;
   $('#folder-panel-btn').setAttribute('aria-expanded', String(ui.folderPanel));
+  syncAddButtons();
   const others = manage ? ownFolders().filter((f) => !b.folderIds.includes(f.id)) : [];
   $('#folder-suggestions').innerHTML = others.length
     ? '<span class="small muted">Or reuse a folder you already added:</span>' + others.map((f) =>
@@ -470,6 +474,8 @@ function renderBoardModal() {
   }).join('');
   $('#board-folder-options').innerHTML = opts || '<p class="small muted" style="margin:0">No folders yet. Add one below: a local folder that is a git repo, or a GitHub URL to clone.</p>';
   updateBoardHint();
+  syncAddButtons();
+  renderGh();
 }
 
 function updateBoardHint() {
@@ -491,14 +497,180 @@ function openBoardModal() {
   $('#board-name-input').value = '';
   $('#modal-folder-input').value = '';
   showError($('#modal-folder-error'), '');
+  $('#gh-search').value = '';
+  Object.assign(ui.gh, { repos: null, listError: '', error: '', signedOut: false });
   $('#board-modal').hidden = false;
   renderBoardModal();
+  if (ghOn()) ghRefresh();
   setTimeout(() => $('#board-name-input').focus(), 0);
 }
 
 function closeBoardModal() {
   ui.boardModal = false;
+  clearTimeout(ui.gh.timer);
+  clearTimeout(ui.gh.search);
   $('#board-modal').hidden = true;
+}
+
+// ---------- folder dialog and GitHub (device page only) ----------
+
+// Only the page of a device app can open the folder dialog or use the GitHub login on it.
+function ghOn() { return ui.local && isDevice(); }
+
+// On the device page an empty field turns Add (or Connect) into "Choose…", which opens the folder dialog.
+const ADD_BUTTONS = [['#modal-folder-input', '#modal-folder-btn', 'Add'], ['#folder-input', '#folder-connect-btn', 'Connect']];
+function syncAddButtons() {
+  for (const [input, btn, label] of ADD_BUTTONS) {
+    const b = $(btn);
+    if (!b.disabled) b.textContent = ghOn() && !$(input).value.trim() ? 'Choose…' : label;
+  }
+}
+
+// Opens the folder dialog on this PC. The picked path, or '' when it was cancelled or failed.
+async function pickFolder(show, btn) {
+  btn.disabled = true;
+  try {
+    show('');
+    return (await api('POST', '/local/pick-folder')).path || '';
+  } catch (e) {
+    show(e.message);
+    return '';
+  } finally {
+    btn.disabled = false;
+    if (document.activeElement === document.body) btn.focus(); // a disabled button lost it
+  }
+}
+
+function ghSignedIn() { const s = ui.gh.status; return !!s && (s.source === 'login' || s.source === 'env'); }
+
+// The folder of this device a repo already is: the repo itself, or the user's fork of a repo they cannot push to.
+function ghLocal(r) {
+  const s = ui.gh.status;
+  const slugs = [r.slug.toLowerCase()];
+  if (!r.canPush && s && s.login) slugs.push((s.login + '/' + r.slug.split('/')[1]).toLowerCase());
+  return ownFolders().find((f) => f.slug && slugs.includes(f.slug.toLowerCase())) || null;
+}
+
+function ghRow(r) {
+  const here = ghLocal(r);
+  const pushed = Date.parse(r.pushedAt);
+  const line = [r.private ? 'private' : '', pushed ? 'pushed ' + ago(pushed) : ''].filter(Boolean).join(' · ');
+  const state = ui.gh.adding === r.slug ? '<span class="gh-state">' + (r.canPush ? 'Cloning…' : 'Forking…') + '</span>'
+    : here ? '<span class="gh-state here">On this device</span>'
+    : !r.canPush ? '<span class="gh-state">No push access, will be forked</span>' : '';
+  return '<button type="button" class="option gh-row" data-action="gh-pick" data-slug="' + esc(r.slug) + '"' +
+    (r.description ? ' title="' + esc(r.description) + '"' : '') + (ui.gh.adding === r.slug ? ' aria-busy="true"' : '') + '>' +
+    '<span class="option-text"><b>' + esc(r.slug) + '</b>' + (line ? '<span>' + esc(line) + '</span>' : '') + '</span>' + state + '</button>';
+}
+
+function renderGh() {
+  const sec = $('#gh-section');
+  sec.hidden = !ghOn();
+  if (sec.hidden) return;
+  const focused = document.activeElement;
+  const hadFocus = sec.contains(focused);
+  const s = ui.gh.status;
+  const signedIn = ghSignedIn();
+  const pending = s && !signedIn ? s.pending : null;
+
+  setHtml($('#gh-account'), !s ? ''
+    : s.source === 'login' ? esc(s.login) + ' · <button type="button" class="link-btn gh-signout" data-action="gh-logout">Sign out</button>'
+    : s.source === 'env' ? 'Signed in through GITHUB_TOKEN' : '');
+  const notSetUp = !!s && !signedIn && !pending && !s.clientId;
+  setHtml($('#gh-note'), notSetUp ? 'GitHub login is not set up on this device.'
+    : ui.gh.signedOut && !signedIn ? 'Signed out on this device. To revoke Taskpilot\'s access on GitHub too, open ' +
+      '<a href="https://github.com/settings/applications" target="_blank" rel="noopener">github.com/settings/applications</a>.' : '');
+  $('#gh-note').hidden = !$('#gh-note').innerHTML;
+  showError($('#gh-error'), signedIn ? ui.gh.error : ui.gh.error || (s && s.error) || '');
+  $('#gh-login-btn').hidden = !s || signedIn || !!pending || notSetUp;
+
+  $('#gh-pending').hidden = !pending;
+  if (pending) {
+    $('#gh-code').textContent = pending.userCode;
+    $('#gh-verify').href = /^https:\/\/github\.com\//.test(pending.verificationUri || '') ? pending.verificationUri : 'https://github.com/login/device';
+  }
+
+  $('#gh-repos').hidden = !signedIn;
+  if (signedIn) {
+    const repos = ui.gh.repos;
+    setHtml($('#gh-list'), ui.gh.listError ? '<p class="form-error">' + esc(ui.gh.listError) + '</p>'
+      : !repos ? '<p class="small muted gh-empty">Loading…</p>'
+      : !repos.length ? '<p class="small muted gh-empty">No repos found.</p>'
+      : repos.slice(0, 100).map(ghRow).join(''));
+  }
+
+  // Keep the focus in the dialog when the part that had it was replaced or hidden.
+  if (hadFocus && (!focused.isConnected || focused.closest('[hidden]'))) {
+    const slug = focused.dataset && focused.dataset.slug;
+    const row = slug && Array.from(document.querySelectorAll('#gh-list [data-slug]')).find((b) => b.dataset.slug === slug);
+    const next = row || ['#gh-search', '#gh-copy-btn', '#gh-login-btn'].map((sel) => $(sel)).find((el) => !el.closest('[hidden]'));
+    if (next) next.focus();
+  }
+}
+
+// Takes a status of /local/github: polls while a login waits, and loads the repos once signed in.
+function ghApply(status) {
+  const was = ghSignedIn();
+  ui.gh.status = status;
+  if (ghSignedIn()) ui.gh.signedOut = false;
+  if (!ghSignedIn()) ui.gh.repos = null;
+  else if (!was || !ui.gh.repos) ghLoadRepos();
+  clearTimeout(ui.gh.timer);
+  if (status.pending && ui.boardModal) ui.gh.timer = setTimeout(ghRefresh, 2000);
+  renderGh();
+}
+
+async function ghRefresh() {
+  try {
+    const status = await api('GET', '/local/github');
+    if (ui.boardModal) ghApply(status);
+  } catch (e) {
+    if (!ui.boardModal) return;
+    clearTimeout(ui.gh.timer);
+    if (ui.gh.status && ui.gh.status.pending) ui.gh.timer = setTimeout(ghRefresh, 2000); // try again while it waits
+    else { ui.gh.error = e.message; renderGh(); }
+  }
+}
+
+async function ghLoadRepos() {
+  const seq = ++ui.gh.seq;
+  const q = $('#gh-search').value.trim();
+  try {
+    const { repos } = await api('GET', '/local/github/repos?q=' + encodeURIComponent(q));
+    if (seq !== ui.gh.seq || !ui.boardModal) return;
+    ui.gh.repos = Array.isArray(repos) ? repos : [];
+    ui.gh.listError = '';
+  } catch (e) {
+    if (seq !== ui.gh.seq || !ui.boardModal) return;
+    if (e.status === 401) return ghRefresh(); // the device app has signed out: the section asks to log in again
+    ui.gh.listError = e.message;
+  }
+  renderGh();
+}
+
+// A repo row: tick the folder it already is on this device, or have the device clone (or fork) it.
+async function ghPick(slug) {
+  const r = (ui.gh.repos || []).find((x) => x.slug === slug);
+  if (!r || ui.gh.adding) return;
+  const show = (msg) => showError($('#modal-folder-error'), msg);
+  const picked = ui.modalFolders; // the dialog may be closed and opened again before the clone is done
+  const here = ghLocal(r);
+  show('');
+  if (here) {
+    picked.add(here.id);
+    return renderBoardModal();
+  }
+  ui.gh.adding = slug;
+  renderGh();
+  try {
+    const { folder: f } = await api('POST', '/api/folders', { github: slug });
+    picked.add(f.id);
+  } catch (e) {
+    show(e.message);
+  } finally {
+    ui.gh.adding = null;
+    if (S) renderAll();
+  }
 }
 
 // ---------- task modal ----------
@@ -775,6 +947,40 @@ const actions = {
     if (ui.modalFolders.has(id)) ui.modalFolders.delete(id); else ui.modalFolders.add(id);
     renderBoardModal();
   },
+  'gh-login': async () => {
+    ui.gh.error = '';
+    ui.gh.signedOut = false;
+    try {
+      const pending = await api('POST', '/local/github/login');
+      if (ui.boardModal) ghApply(Object.assign({}, ui.gh.status, { pending, error: '' }));
+      if (!$('#gh-pending').hidden) $('#gh-copy-btn').focus();
+    } catch (e) {
+      ui.gh.error = e.message;
+      renderGh();
+    }
+  },
+  'gh-copy': async () => {
+    const btn = $('#gh-copy-btn');
+    try {
+      await navigator.clipboard.writeText($('#gh-code').textContent);
+      btn.textContent = 'Copied';
+      setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
+    } catch (e) {
+      getSelection().selectAllChildren($('#gh-code')); // copying by hand still works
+    }
+  },
+  'gh-logout': async () => {
+    ui.gh.error = '';
+    try {
+      const status = await api('POST', '/local/github/logout');
+      ui.gh.signedOut = true; // ghApply clears it when GITHUB_TOKEN still signs this device in
+      if (ui.boardModal) ghApply(status);
+    } catch (e) {
+      ui.gh.error = e.message;
+      renderGh();
+    }
+  },
+  'gh-pick': (el) => ghPick(el.dataset.slug),
   'create-board': () => run(async () => {
     const { board: b } = await api('POST', '/api/boards', { name: $('#board-name-input').value, folderIds: Array.from(ui.modalFolders) });
     openBoard(b.id);
@@ -894,17 +1100,23 @@ document.addEventListener('submit', async (e) => {
   if (kind === 'connect-folder') {
     const boardId = ui.board; // another board may be open when a clone is done
     const show = boardErrors(boardId, '#folder-error');
-    const value = $('#folder-input').value.trim();
-    const f = await addFolderFrom(value, show, form.querySelector('button'));
+    const btn = $('#folder-connect-btn');
+    let value = $('#folder-input').value.trim();
+    if (!value && ghOn() && !(value = await pickFolder(show, btn))) return;
+    const f = await addFolderFrom(value, show, btn);
     if (!f) return;
     const draft = ui.drafts.get(boardId);
-    if (ui.board === boardId) $('#folder-input').value = '';
+    if (ui.board === boardId) { $('#folder-input').value = ''; syncAddButtons(); }
     else if (draft) draft.folder = '';
     const b = S && S.boards.find((x) => x.id === boardId);
     if (b && !b.folderIds.includes(f.id)) run(() => api('PATCH', '/api/boards/' + b.id, { folderIds: b.folderIds.concat(f.id) }), show);
   } else if (kind === 'modal-folder') {
     const input = $('#modal-folder-input');
-    const f = await addFolderFrom(input.value.trim(), (msg) => showError($('#modal-folder-error'), msg), $('#modal-folder-btn'));
+    const show = (msg) => showError($('#modal-folder-error'), msg);
+    const btn = $('#modal-folder-btn');
+    let value = input.value.trim();
+    if (!value && ghOn() && !(value = await pickFolder(show, btn))) return;
+    const f = await addFolderFrom(value, show, btn);
     if (f) { input.value = ''; ui.modalFolders.add(f.id); renderBoardModal(); }
   } else if (kind === 'login') {
     const password = $('#login-password').value;
@@ -924,6 +1136,11 @@ document.addEventListener('submit', async (e) => {
 });
 
 $('#board-name-input').addEventListener('input', updateBoardHint);
+for (const [input] of ADD_BUTTONS) $(input).addEventListener('input', syncAddButtons);
+$('#gh-search').addEventListener('input', () => {
+  clearTimeout(ui.gh.search);
+  ui.gh.search = setTimeout(ghLoadRepos, 250);
+});
 $('#device-list').addEventListener('change', (e) => {
   const sel = e.target.closest('select[data-move-from]');
   if (!sel || !sel.value) return;

@@ -306,6 +306,31 @@ a:hover { color: #16318F; }
 .login-card { width: 100%; max-width: 360px; background: #fff; border: 1px solid var(--line); border-radius: 16px; padding: 24px; display: flex; flex-direction: column; gap: 12px; box-shadow: 0 20px 50px rgba(22,24,29,.12); }
 fieldset.field { min-width: 0; }
 
+/* New board: "From GitHub" (device page only) */
+.gh { display: flex; flex-direction: column; gap: 8px; padding-top: 14px; border-top: 1px solid var(--line-soft); }
+.gh-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; min-height: 28px; }
+.gh-title { margin: 0; font-size: 13px; font-weight: 600; color: var(--ink); }
+.gh-account { display: inline-flex; align-items: center; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.gh-account .link-btn { min-height: 28px; }
+.gh-note { margin: 0; line-height: 1.45; }
+.gh-login { align-self: flex-start; }
+.gh-pending { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; background: var(--blue-bg); border: 1px solid var(--blue-line); border-radius: 12px; padding: 12px 14px; }
+.gh-pending p { margin: 0; }
+.gh-pending a { font-size: 13px; font-weight: 600; }
+.gh-code-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.gh-code { font-family: var(--mono); font-size: 24px; font-weight: 600; letter-spacing: .12em; color: var(--blue-ink); user-select: all; }
+.gh-repos { display: flex; flex-direction: column; gap: 8px; }
+.gh-search { flex: 0 0 auto; width: 100%; }
+.gh-list { display: flex; flex-direction: column; gap: 4px; max-height: 248px; overflow-y: auto; padding-right: 2px; }
+.gh-list .form-error, .gh-empty { margin: 0; padding: 4px 0; }
+.gh-row { flex: 0 0 auto; min-height: 44px; gap: 8px; padding: 5px 10px; font-size: 13px; }
+.gh-row:hover { background: #FAFAF7; }
+.gh-row .option-text b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gh-row[aria-busy="true"] { cursor: progress; }
+.gh-row:focus-visible { outline-offset: -2px; }
+.gh-state { flex: 0 0 auto; max-width: 45%; font-size: 12px; color: var(--muted); text-align: right; }
+.gh-state.here { color: var(--green-ink); font-weight: 600; }
+
 /* phone layout */
 .menu-btn, .col-tabs { display: none; }
 @media (max-width: 699px) {

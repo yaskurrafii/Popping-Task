@@ -64,7 +64,7 @@
               <form class="row-form" data-form="connect-folder">
                 <label for="folder-input" class="label">Folder path or GitHub URL</label>
                 <input id="folder-input" type="text" class="input" autocomplete="off" placeholder="C:\Users\you\projects\web or  https://github.com/you/api">
-                <button type="submit" class="btn-dark">Connect</button>
+                <button type="submit" class="btn-dark" id="folder-connect-btn">Connect</button>
               </form>
               <p class="form-error" id="folder-error" hidden></p>
               <div id="folder-suggestions" class="chip-row"></div>
@@ -133,6 +133,28 @@
           </form>
           <p class="form-error" id="modal-folder-error" hidden></p>
         </fieldset>
+        <section class="gh" id="gh-section" aria-labelledby="gh-title" hidden>
+          <div class="gh-head">
+            <h3 class="gh-title" id="gh-title">From GitHub</h3>
+            <span class="small muted gh-account" id="gh-account"></span>
+          </div>
+          <p class="small muted gh-note" id="gh-note" hidden></p>
+          <p class="form-error" id="gh-error" role="alert" hidden></p>
+          <button type="button" class="btn-light gh-login" data-action="gh-login" id="gh-login-btn" hidden>Login with GitHub</button>
+          <div class="gh-pending" id="gh-pending" hidden>
+            <div class="gh-code-row">
+              <span class="gh-code" id="gh-code"></span>
+              <button type="button" class="btn-light sm" data-action="gh-copy" id="gh-copy-btn">Copy</button>
+            </div>
+            <a id="gh-verify" href="https://github.com/login/device" target="_blank" rel="noopener">Open github.com/login/device</a>
+            <p class="small muted" role="status">Waiting for you to authorize…</p>
+          </div>
+          <div class="gh-repos" id="gh-repos" hidden>
+            <label for="gh-search" class="sr-only">Search your repos or paste owner/name</label>
+            <input id="gh-search" type="search" class="input gh-search" autocomplete="off" spellcheck="false" placeholder="Search your repos or paste owner/name">
+            <div id="gh-list" class="gh-list"></div>
+          </div>
+        </section>
       </div>
       <div class="dialog-foot">
         <span id="board-modal-hint" class="hint-warn"></span>

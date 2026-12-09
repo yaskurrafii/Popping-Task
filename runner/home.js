@@ -145,7 +145,9 @@ async function main() {
     if (fs.existsSync(from) && holdsWork(from)) remember(from, folder());
     return;
   }
-  const info = JSON.stringify({ home: folder(), uiPort: settings(__dirname).uiPort });
+  // --old <runner folder>: the settings of the install that will be replaced count, as they will be taken over.
+  const old = process.argv[2] === '--old' && process.argv[3] ? path.resolve(process.argv[3]) : '';
+  const info = JSON.stringify({ home: folder(), uiPort: settings(__dirname, folder(), old).uiPort });
   console.log(info.replace(/[^\x20-\x7e]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))); // the console may not be UTF-8
 }
 

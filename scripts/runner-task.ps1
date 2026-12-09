@@ -14,7 +14,8 @@ function Get-InstallCommand([string]$Root, [string]$Arguments) {
 
 # runner\home.js decides where the app keeps its files: {home, uiPort}. Without node (-Remove must work
 # after Node.js was uninstalled) the same is worked out here.
-function Get-RunnerInfo([string]$Root, [string]$Node) {
+# $OldRoot: the project folder of the install that will be replaced. Its settings (its port) will be taken over.
+function Get-RunnerInfo([string]$Root, [string]$Node, [string]$OldRoot = '') {
   if (-not $Node) {
     $folder = if ($env:TASKPILOT_HOME) { $env:TASKPILOT_HOME } else { "$env:LOCALAPPDATA\Taskpilot" }
     $port = 4320
@@ -22,7 +23,7 @@ function Get-RunnerInfo([string]$Root, [string]$Node) {
     if (-not $port) { $port = 4320 }
     return [pscustomobject]@{ home = $folder; uiPort = $port }
   }
-  $json = & $Node "$Root\runner\home.js"
+  $json = if ($OldRoot) { & $Node "$Root\runner\home.js" --old "$OldRoot\runner" } else { & $Node "$Root\runner\home.js" }
   if ($LASTEXITCODE -ne 0) { throw 'Could not read the settings of Taskpilot. See the message above.' }
   ConvertFrom-Json "$json"
 }
@@ -77,11 +78,11 @@ function Write-StartMenuEntry([string]$Entry, [string]$Url) {
 # the running app is stopped. If a later step fails, the app that was installed before is brought back.
 function Install-Runner([string]$Root, [string]$Entry, [string]$Node, [string]$User) {
   $new = New-RunnerTask $Root $Node $User
-  $info = Get-RunnerInfo $Root $Node
   $old = Get-ScheduledTask -TaskName $RunnerTask -ErrorAction SilentlyContinue
   $oldXml = if ($old) { Export-ScheduledTask -TaskName $RunnerTask -ErrorAction Stop }
   $oldRoot = Get-TaskRoot $old
   $other = Get-OtherRoot $Root $old
+  $info = Get-RunnerInfo $Root $Node $other
   if ($other) { Write-Host "This replaces the Taskpilot that was installed from $other" }
 
   # Disabled, so that it cannot start before the old app has stopped.

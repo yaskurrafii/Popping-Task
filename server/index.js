@@ -148,17 +148,30 @@ function uniqueFolderName(base) {
 }
 
 let folderTimeoutMs = 180000;
+let folderTimeoutLongMs = 15 * 60 * 1000; // a clone, or a fork and a clone
 let hubAuth = null; // the running hub's auth (routes are module-level)
 
+// "owner/name", with no part that is only dots.
+const validSlug = (s) => typeof s === 'string' && /^[\w.-]+\/[\w.-]+$/.test(s) && !s.split('/').some((x) => /^\.+$/.test(x));
+
 // Ask the device's runner to inspect/clone the folder, then record what it reports.
-async function addFolder(deviceId, input) {
+// github: "owner/name" to add a GitHub repo (cloned, or forked and cloned, by the runner).
+async function addFolder(deviceId, input, github) {
   const d = devices.get(deviceId);
   input = str(input, 1000).replace(/^"(.*)"$/, '$1');
-  if (!input) throw bad('Enter a folder path or a GitHub URL');
+  if (github !== undefined && github !== null && github !== '') {
+    if (!validSlug(github)) throw bad('Pick a GitHub repo as owner/name');
+  } else {
+    github = '';
+    if (!input) throw bad('Enter a folder path or a GitHub URL');
+  }
   if (!devices.isOnline(d)) throw new HttpError(409, d.name + ' is offline');
   const reqId = store.id('r');
-  const answer = waitForFolderResult(d.id, reqId, folderTimeoutMs);
-  devices.enqueue(d.id, { type: 'addFolder', payload: { reqId, input } });
+  const long = github || /^(https?:\/\/|git@|ssh:\/\/)/i.test(input);
+  const answer = waitForFolderResult(d.id, reqId, long ? folderTimeoutLongMs : folderTimeoutMs);
+  const payload = { reqId, input };
+  if (github) payload.github = github;
+  devices.enqueue(d.id, { type: 'addFolder', payload });
   const res = await answer;
   if (res.error) throw bad(String(res.error));
   const info = res.folder;
@@ -176,6 +189,8 @@ async function addFolder(deviceId, input) {
     defaultBranch: str(info.defaultBranch, 200),
     addedAt: Date.now()
   };
+  // Only which repo it is a fork of: the login and the token stay on the device.
+  if (info.github && typeof info.github === 'object') folder.github = { fork: str(info.github.fork, 200) };
   store.db.folders.push(folder);
   store.save();
   return folder;
@@ -218,7 +233,7 @@ route('GET', /^\/api\/events$/, (req, res) => {
 route('POST', /^\/api\/folders$/, async (req) => {
   boards.requireOwner(req.viewer, req.viewer.deviceId);
   const body = await readBody(req);
-  return { folder: await addFolder(req.viewer.deviceId, body.input) };
+  return { folder: await addFolder(req.viewer.deviceId, body.input, body.github) };
 });
 
 route('PATCH', /^\/api\/folders\/([\w-]+)$/, async (req, res, m) => {
@@ -541,6 +556,7 @@ async function createHub(opts) {
   const auth = createAuth(password);
   hubAuth = auth;
   folderTimeoutMs = opts.folderTimeoutMs || 180000;
+  folderTimeoutLongMs = opts.folderTimeoutLongMs || 15 * 60 * 1000;
 
   const server = http.createServer(async (req, res) => {
     try {

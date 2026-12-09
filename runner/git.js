@@ -5,12 +5,22 @@ const fs = require('fs');
 const path = require('path');
 const { marked, killTree } = require('./proc');
 
+// The GitHub token as environment-only git config: an auth header for https://github.com/ that is never in
+// an argument, a URL or a file.
+function tokenEnv(token) {
+  return {
+    GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader',
+    GIT_CONFIG_VALUE_0: 'AUTHORIZATION: basic ' + Buffer.from('x-access-token:' + token).toString('base64')
+  };
+}
+
 // opts.signal: when aborted, git and its hooks are killed. The promise settles when they are gone
-// (see killTree for a process a hook left behind).
-function git(args, cwd, { signal, ...opts } = {}) {
+// (see killTree for a process a hook left behind). opts.token: the GitHub token, see tokenEnv.
+function git(args, cwd, { signal, token, ...opts } = {}) {
   return new Promise((resolve, reject) => {
     if (signal && signal.aborted) return reject(new Error('git ' + args[0] + ' was stopped'));
-    const { env, mark } = marked();
+    const { env, mark } = marked(token ? { ...process.env, ...tokenEnv(token) } : process.env);
     const child = execFile('git', args, Object.assign({ cwd, env, windowsHide: true, maxBuffer: 20 * 1024 * 1024 }, opts), (err, stdout, stderr) => {
       if (signal) signal.removeEventListener('abort', kill);
       if (err) {
@@ -55,9 +65,13 @@ async function inspect(dir) {
   return { exists: true, isRepo: true, root, remote, slug: parseSlug(remote), defaultBranch, hasCommits };
 }
 
-function clone(url, dest) {
+function clone(url, dest, { token } = {}) {
   fs.mkdirSync(path.dirname(dest), { recursive: true });
-  return git(['clone', url, dest], path.dirname(dest), { timeout: 10 * 60 * 1000 });
+  return git(['clone', url, dest], path.dirname(dest), { timeout: 10 * 60 * 1000, token });
+}
+
+function fetch(repoRoot, remote, { token, signal } = {}) {
+  return git(['fetch', remote], repoRoot, { timeout: 5 * 60 * 1000, token, signal });
 }
 
 // git can fail when two processes add a worktree to the same repo at the same moment, so adds wait for
@@ -153,8 +167,8 @@ async function commitAll(wt, message, signal) {
   return { sha, stat };
 }
 
-function push(wt, branch, signal) {
-  return git(['push', '-u', 'origin', branch], wt, { timeout: 5 * 60 * 1000, signal });
+function push(wt, branch, signal, { token } = {}) {
+  return git(['push', '-u', 'origin', branch], wt, { timeout: 5 * 60 * 1000, signal, token });
 }
 
 // Remove the lock files a killed git left in a worktree that nothing else uses.
@@ -166,4 +180,4 @@ async function clearLocks(wt, branch) {
   }
 }
 
-module.exports = { git, isUrl, parseSlug, inspect, clone, addWorktree, removeWorktree, commitAll, push, clearLocks };
+module.exports = { git, tokenEnv, isUrl, parseSlug, inspect, clone, fetch, addWorktree, removeWorktree, commitAll, push, clearLocks };

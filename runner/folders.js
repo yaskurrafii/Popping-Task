@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const git = require('./git');
+const github = require('./github');
 
 // Resolve symlinks and junctions when the path exists, so a link cannot point out of a root.
 function real(p) {
@@ -40,13 +41,68 @@ function assertAllowed(cfg, workspace, p) {
   if (!allowed(cfg, workspace, p)) throw outsideError(cfg);
 }
 
-// workspace: the folders with cloned repos; new clones go to the first one.
-// Inspect (or clone) a folder for the hub. Returns {name, path, repoRoot, remote, slug, defaultBranch}.
-async function add(cfg, input, { workspace }) {
-  input = String(input || '').trim().replace(/^"(.*)"$/, '$1');
-  if (!input) throw new Error('Enter a folder path or a GitHub URL');
+// "owner/name", with no part that is only dots (it becomes a folder name).
+const validSlug = (s) => typeof s === 'string' && /^[\w.-]+\/[\w.-]+$/.test(s) && !s.split('/').some((x) => /^\.+$/.test(x));
+
+// cfg.githubGitBase is for tests: it replaces https://github.com in clone URLs.
+const gitUrl = (cfg, slug) => (cfg.githubGitBase || 'https://github.com') + '/' + slug + '.git';
+
+// Folder names for a clone of `slug`: <name>, <owner>-<name>, <owner>-<name>-2, ...
+function* cloneNames(slug) {
+  const [owner, name] = slug.split('/');
+  yield name;
+  yield owner + '-' + name;
+  for (let n = 2; ; n++) yield owner + '-' + name + '-' + n;
+}
+
+// A GitHub repo as a folder: cloned when the user can push to it, else forked and the fork cloned, with the
+// original as remote `upstream`. A folder that already holds a clone of the target is used as it is; one that
+// holds anything else (a clone of the original too) is skipped, so pushes never go to a repo the user does not
+// own. Returns the folder and the original's slug for a fork ('' otherwise).
+async function fromGithub(cfg, slug, workspace) {
+  if (!validSlug(slug)) throw new Error('Pick a GitHub repo as owner/name');
+  const repo = await github.getRepo(slug);
+  let target = repo.slug;
+  let original = '';
+  if (!repo.canPush) {
+    target = (await github.fork(repo.slug)).slug;
+    original = repo.slug;
+  }
+  if (!validSlug(target)) throw new Error('GitHub sent an invalid repo name: ' + target);
+  const first = [].concat(workspace)[0];
   let dir;
-  if (git.isUrl(input)) {
+  for (const name of cloneNames(target)) {
+    dir = path.join(first, name);
+    const existing = await git.inspect(dir);
+    if (!existing.exists) {
+      const url = gitUrl(cfg, target);
+      try { await git.clone(url, dir, { token: github.token() }); } catch (e) { throw new Error('Could not clone ' + url + ': ' + e.message); }
+      break;
+    }
+    if (existing.isRepo && norm(existing.root) === norm(real(dir)) && existing.slug.toLowerCase() === target.toLowerCase()) break;
+  }
+  if (original) {
+    await git.git(['remote', 'add', 'upstream', gitUrl(cfg, original)], dir).catch((e) => {
+      if (!/already exists/i.test(e.message)) throw e;
+    });
+  }
+  return { dir, fork: original };
+}
+
+// workspace: the folders with cloned repos; new clones go to the first one.
+// opts.github: "owner/name" to add that GitHub repo (a typed GitHub URL counts too while there is a token).
+// Inspect (or clone) a folder for the hub. Returns {name, path, repoRoot, remote, slug, defaultBranch}, plus
+// github: {login, fork} for a repo added through GitHub.
+async function add(cfg, input, { workspace, github: slug } = {}) {
+  input = String(input || '').trim().replace(/^"(.*)"$/, '$1');
+  if (!slug && git.isUrl(input) && github.token()) slug = git.parseSlug(input);
+  if (!slug && !input) throw new Error('Enter a folder path or a GitHub URL');
+  let dir;
+  let fromGh = null;
+  if (slug) {
+    fromGh = await fromGithub(cfg, slug, workspace);
+    dir = fromGh.dir;
+  } else if (git.isUrl(input)) {
     const slug = git.parseSlug(input);
     const name = (slug ? slug.split('/')[1] : path.basename(input).replace(/\.git$/, '')) || 'repo';
     const places = [].concat(workspace).map((w) => path.join(w, name));
@@ -68,7 +124,9 @@ async function add(cfg, input, { workspace }) {
   if (!info.isRepo) throw new Error('"' + dir + '" is not a git repo. Each folder needs its own repo (run git init, or use the repo folder).');
   // Agents get a checkout of the whole repo, so its root must be allowed too.
   assertAllowed(cfg, workspace, info.root);
-  return { name: path.basename(dir), path: dir, repoRoot: info.root, remote: info.remote, slug: info.slug, defaultBranch: info.defaultBranch };
+  const folder = { name: path.basename(dir), path: dir, repoRoot: info.root, remote: info.remote, slug: info.slug, defaultBranch: info.defaultBranch };
+  if (fromGh) folder.github = { login: cfg.githubLogin || '', fork: fromGh.fork };
+  return folder;
 }
 
-module.exports = { add, allowed, assertAllowed, isUnder };
+module.exports = { add, validSlug, allowed, assertAllowed, isUnder };

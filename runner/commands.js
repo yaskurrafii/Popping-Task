@@ -102,9 +102,9 @@ function create({ cfg, store, agent, outbox, dataDir, workspace, pauser = null, 
       else if (cmd.taskId) store.markDeleted(cmd.taskId);
     },
     async addFolder(cmd) {
-      const { reqId, input } = cmd.payload || {};
+      const { reqId, input, github } = cmd.payload || {};
       try {
-        const folder = await folders.add(cfg, input, { workspace });
+        const folder = await folders.add(cfg, input, { workspace, github });
         store.addFolderRecord(folder);
         outbox.push({ type: 'folder.result', reqId, folder });
       } catch (e) {

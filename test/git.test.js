@@ -136,3 +136,45 @@ test('an add that failed without creating anything is tried again', async (t) =>
   assert.strictEqual(adds, 2);
   assert.ok(fs.existsSync(place('T-1')));
 });
+
+// The GitHub token goes to git only through the environment, and only when there is one.
+test('push, fetch and clone get the token header env only with a token, and never in an argument', async (t) => {
+  const real = childProcess.execFile;
+  const calls = [];
+  t.mock.method(childProcess, 'execFile', (cmd, args, opts, done) => {
+    calls.push({ args, env: opts.env });
+    return real(cmd, args, opts, done);
+  });
+  const file = require.resolve('../runner/git');
+  const loaded = require.cache[file];
+  delete require.cache[file];
+  t.after(() => { require.cache[file] = loaded; });
+  const g = require('../runner/git');
+  const remote = path.join(base, 'remote.git');
+  run('init', '-q', '--bare', remote);
+  run('remote', 'add', 'origin', remote);
+
+  await g.push(repo, 'main');
+  assert.strictEqual(calls.at(-1).args[0], 'push');
+  assert.ok(!('GIT_CONFIG_COUNT' in calls.at(-1).env));
+
+  const header = 'AUTHORIZATION: basic ' + Buffer.from('x-access-token:secret-tok').toString('base64');
+  const expected = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.https://github.com/.extraheader', GIT_CONFIG_VALUE_0: header };
+  assert.deepStrictEqual(g.tokenEnv('secret-tok'), expected);
+  await g.push(repo, 'main', undefined, { token: 'secret-tok' });
+  await g.fetch(repo, 'origin', { token: 'secret-tok' });
+  await g.clone(remote, path.join(base, 'copy'), { token: 'secret-tok' });
+  for (const c of calls.slice(-3)) {
+    for (const [k, v] of Object.entries(expected)) assert.strictEqual(c.env[k], v, c.args[0] + ' ' + k);
+    assert.ok(c.env.TASKPILOT_PROC, 'still marked for killTree');
+    assert.ok(!c.args.some((a) => /secret-tok|basic /.test(a)), c.args.join(' '));
+  }
+  assert.deepStrictEqual(calls.slice(-3).map((c) => c.args[0]), ['push', 'fetch', 'clone']);
+  await g.fetch(repo, 'origin');
+  assert.ok(!('GIT_CONFIG_COUNT' in calls.at(-1).env));
+  assert.doesNotMatch(fs.readFileSync(path.join(base, 'copy', '.git', 'config'), 'utf8'), /secret-tok|extraheader/);
+  // a failing git with a token does not echo it
+  const err = await g.fetch(repo, 'nowhere', { token: 'secret-tok' }).then(() => null, (e) => e);
+  assert.ok(err);
+  assert.doesNotMatch(err.message, /secret-tok|basic /);
+});

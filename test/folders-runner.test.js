@@ -96,3 +96,96 @@ test('a folder inside the root whose repo root is outside is rejected', async ()
   await assert.rejects(folders.add(narrow, sub, { workspace }),
     { message: 'That folder is outside the folders this device allows (' + sub + ')' + HOW_TO_ALLOW });
 });
+
+// ---------- a GitHub repo as a folder ----------
+// The fake GitHub answers the API; clones come from bare repos under <base>/github.com/<owner>/<name>.git, so
+// the clone URLs still read as GitHub ones and no network is used.
+const { pathToFileURL } = require('url');
+const github = require('../runner/github');
+const { startFakeGithub } = require('./fakegithub');
+
+const run = (cwd, ...args) => execFileSync('git', args, { cwd, windowsHide: true }).toString().trim();
+
+// A bare repo at <base>/github.com/<slug>.git with one commit.
+function bareRepo(slug) {
+  const seed = path.join(base, 'seed', slug);
+  makeRepo(seed);
+  const bare = path.join(base, 'github.com', slug + '.git');
+  fs.mkdirSync(path.dirname(bare), { recursive: true });
+  run(base, 'clone', '-q', '--bare', seed, bare);
+  return bare;
+}
+
+// repos: the user's own; others: visible but not the user's.
+async function withGithub(t, repos, others = []) {
+  const gh = await startFakeGithub({ repos, others, user: { login: 'me' } });
+  t.after(() => gh.close());
+  cfg.githubApi = gh.api;
+  cfg.githubToken = 'tok-1';
+  cfg.githubLogin = 'me';
+  cfg.githubGitBase = pathToFileURL(path.join(base, 'github.com')).href;
+  github.configure(cfg);
+  t.after(() => github.configure({}));
+  return gh;
+}
+const gitUrl = (slug) => cfg.githubGitBase + '/' + slug + '.git';
+
+test('a repo the user can push to is cloned to workspace/<name>', async (t) => {
+  await withGithub(t, [{ full_name: 'alice/app', permissions: { push: true } }]);
+  bareRepo('alice/app');
+  const f = await folders.add(cfg, '', { workspace, github: 'alice/app' });
+  assert.strictEqual(f.path.toLowerCase(), path.join(workspace, 'app').toLowerCase());
+  assert.strictEqual(f.slug, 'alice/app');
+  assert.strictEqual(f.remote, gitUrl('alice/app'));
+  assert.deepStrictEqual(f.github, { login: 'me', fork: '' });
+  assert.ok(fs.existsSync(path.join(workspace, 'app', 'README.md')));
+  // the token is in no git config on disk
+  assert.doesNotMatch(fs.readFileSync(path.join(workspace, 'app', '.git', 'config'), 'utf8'), /extraheader|tok-1/i);
+});
+
+test('a repo the user cannot push to is forked, cloned with an upstream remote, and named in github.fork', async (t) => {
+  const gh = await withGithub(t, [], [{ full_name: 'alice/app', permissions: { push: false } }]);
+  bareRepo('me/app');
+  const f = await folders.add(cfg, '', { workspace, github: 'alice/app' });
+  assert.ok(gh.requests.some((r) => r.method === 'POST' && r.url === '/api/repos/alice/app/forks'));
+  assert.strictEqual(f.path.toLowerCase(), path.join(workspace, 'app').toLowerCase());
+  assert.strictEqual(f.slug, 'me/app');
+  assert.deepStrictEqual(f.github, { login: 'me', fork: 'alice/app' });
+  assert.strictEqual(run(f.path, 'remote', 'get-url', 'upstream'), gitUrl('alice/app'));
+});
+
+test('a fork does not reuse a clone of the original: it goes to <owner>-<name>', async (t) => {
+  await withGithub(t, [], [{ full_name: 'alice/app' }]);
+  bareRepo('alice/app');
+  bareRepo('me/app');
+  run(base, 'clone', '-q', gitUrl('alice/app'), path.join(workspace, 'app'));
+  const f = await folders.add(cfg, '', { workspace, github: 'alice/app' });
+  assert.strictEqual(f.path.toLowerCase(), path.join(workspace, 'me-app').toLowerCase());
+  assert.strictEqual(f.slug, 'me/app');
+  assert.strictEqual(run(path.join(workspace, 'app'), 'remote', 'get-url', 'origin'), gitUrl('alice/app'), 'the original clone is left alone');
+  // a folder there that is not the fork pushes it on to <owner>-<name>-2
+  fs.rmSync(path.join(workspace, 'me-app'), { recursive: true, force: true });
+  fs.mkdirSync(path.join(workspace, 'me-app'));
+  const g = await folders.add(cfg, '', { workspace, github: 'alice/app' });
+  assert.strictEqual(g.path.toLowerCase(), path.join(workspace, 'me-app-2').toLowerCase());
+});
+
+test('an existing folder whose origin is the repo is reused without a clone', async (t) => {
+  await withGithub(t, [{ full_name: 'alice/app', permissions: { push: true } }]);
+  bareRepo('alice/app');
+  run(base, 'clone', '-q', gitUrl('alice/app'), path.join(workspace, 'app'));
+  fs.writeFileSync(path.join(workspace, 'app', 'mine.txt'), 'local work\n');
+  const f = await folders.add(cfg, '', { workspace, github: 'alice/app' });
+  assert.strictEqual(f.path.toLowerCase(), path.join(workspace, 'app').toLowerCase());
+  assert.ok(fs.existsSync(path.join(workspace, 'app', 'mine.txt')), 'not cloned again');
+  assert.deepStrictEqual(f.github, { login: 'me', fork: '' });
+});
+
+test('a typed GitHub URL while a token is set goes the GitHub way', async (t) => {
+  const gh = await withGithub(t, [{ full_name: 'alice/app', permissions: { push: true } }]);
+  bareRepo('alice/app');
+  const f = await folders.add(cfg, 'https://github.com/alice/app.git', { workspace });
+  assert.ok(gh.requests.some((r) => r.method === 'GET' && r.url === '/api/repos/alice/app'));
+  assert.strictEqual(f.slug, 'alice/app');
+  assert.deepStrictEqual(f.github, { login: 'me', fork: '' });
+});

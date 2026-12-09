@@ -93,3 +93,47 @@ test('unknown device token rejected', async () => {
   const res = await add({ token: 'nope' }, 'C:\\code\\app');
   assert.strictEqual(res.status, 401);
 });
+
+// ---------- a GitHub repo as a folder ----------
+
+test('{github} is sent to the device, and the folder keeps only github.fork', async () => {
+  const r = await pairDevice('Laptop');
+  const reply = () => ({ folder: Object.assign(info('C:\ws\app').folder, { slug: 'me/app', github: { login: 'me', fork: 'alice/app', token: 'x' } }) });
+  const [res, cmd] = await Promise.all([
+    hub.fetchJson('/api/folders', { method: 'POST', device: r.token, body: { github: 'alice/app' } }),
+    runnerAnswers(r, reply)
+  ]);
+  assert.strictEqual(cmd.payload.github, 'alice/app');
+  assert.strictEqual(res.status, 200, JSON.stringify(res.json));
+  assert.deepStrictEqual(res.json.folder.github, { fork: 'alice/app' });
+  assert.deepStrictEqual(hub.store.db.folders[0].github, { fork: 'alice/app' });
+  // a path add has no github field
+  const [res2] = await Promise.all([add(r, 'C:\code\other'), runnerAnswers(r, () => info('C:\code\other'))]);
+  assert.strictEqual(res2.json.folder.github, undefined);
+});
+
+test('a bad github slug is rejected before the device is asked', async () => {
+  const r = await pairDevice('Laptop');
+  for (const github of ['a', 'a/b/c', '../x', 'a b/c', 5]) {
+    const res = await hub.fetchJson('/api/folders', { method: 'POST', device: r.token, body: { github } });
+    assert.strictEqual(res.status, 400, String(github));
+    assert.strictEqual(res.json.error, 'Pick a GitHub repo as owner/name');
+  }
+  assert.ok(!((hub.store.db.commands || {})[r.dev.id] || []).some((c) => c.type === 'addFolder'));
+});
+
+test('a github add or a typed URL waits the long timeout, a path the short one', async () => {
+  await hub.close();
+  hub = await startHub({ password: 'pw', folderTimeoutMs: 200, folderTimeoutLongMs: 1500 });
+  cookie = await hub.login();
+  const r = await pairDevice('Laptop');
+  const timed = async (body) => {
+    const t0 = Date.now();
+    const res = await hub.fetchJson('/api/folders', { method: 'POST', device: r.token, body });
+    assert.strictEqual(res.status, 504);
+    return Date.now() - t0;
+  };
+  assert.ok(await timed({ input: 'C:\code\app' }) < 1000);
+  assert.ok(await timed({ github: 'alice/app' }) >= 1400);
+  assert.ok(await timed({ input: 'https://github.com/alice/app' }) >= 1400);
+});

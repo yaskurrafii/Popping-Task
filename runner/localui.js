@@ -16,6 +16,7 @@ const DEFAULT_HUB = 'http://localhost:4321';
 const MAX_BODY = 1e6;
 const REMOVED = 'This device was removed from the hub. Connect it again to continue.';
 const EXPIRED = 'GitHub login expired. Log in again.';
+const ENV_REJECTED = 'GITHUB_TOKEN was rejected by GitHub.';
 const GITHUB_UNREACHABLE = 'Could not reach GitHub. Check the connection and try again.';
 // The paths the hub's API uses. No dots and no percent-encoding, so the hub cannot read one as
 // something outside /api/.
@@ -206,7 +207,9 @@ async function create({ port, webDir, getConfig, onPair, onRejected, picker, git
       }
       return sendJson(res, 200, { repos: await listRepos(url.searchParams.get('q') || '') });
     } catch (e) {
+      // The saved login is forgotten when GitHub rejects it; GITHUB_TOKEN cannot be, so nothing changes then.
       if (e.unauthorized) {
+        if (githubLogin.status().source !== 'login') throw new HttpError(401, ENV_REJECTED);
         githubLogin.logout(EXPIRED);
         throw new HttpError(401, EXPIRED);
       }
@@ -234,7 +237,10 @@ async function create({ port, webDir, getConfig, onPair, onRejected, picker, git
     if (req.method !== 'GET') throw new HttpError(404, 'Not found');
     const cfg = getConfig();
     if (p === '/local/status') {
-      const status = { paired: !!cfg.token, hubUrl: cfg.hubUrl || DEFAULT_HUB, deviceName: cfg.deviceName || os.hostname() };
+      const status = {
+        paired: !!cfg.token, hubUrl: cfg.hubUrl || DEFAULT_HUB, deviceName: cfg.deviceName || os.hostname(),
+        canPick: !!(picker && picker.available && picker.available())
+      };
       const problem = cfg.problem || (cfg.removed && !cfg.token ? REMOVED : '');
       return sendJson(res, 200, problem ? { ...status, problem } : status);
     }

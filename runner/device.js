@@ -144,6 +144,7 @@ async function start({ dir, cfg, webDir = WEB_DIR, port, signal, ...runnerOpts }
   // The page reports a rejection only while cfg.token is the rejected token.
   github.configure(cfg);
   const githubLogin = ghlogin.create({ cfg, save: saveConfig });
+  githubLogin.fillLogin(); // a token seeded from .env has no login name yet
   const page = await listen({
     port, webDir, getConfig: () => cfg, onPair, onRejected: () => unpair(cfg.token),
     picker: picker.create(), githubLogin, listRepos: (q) => github.listRepos(q)

@@ -58,10 +58,15 @@ function* cloneNames(slug) {
 // A GitHub repo as a folder: cloned when the user can push to it, else forked and the fork cloned, with the
 // original as remote `upstream`. A folder that already holds a clone of the target is used as it is; one that
 // holds anything else (a clone of the original too) is skipped, so pushes never go to a repo the user does not
-// own. Returns the folder and the original's slug for a fork ('' otherwise).
-async function fromGithub(cfg, slug, workspace) {
+// own. Returns the folder and the original's slug for a fork ('' otherwise), or null when `typed` (the user typed
+// the URL) and GitHub does not show the repo to this login: git's own login may still reach it.
+async function fromGithub(cfg, slug, workspace, typed) {
   if (!validSlug(slug)) throw new Error('Pick a GitHub repo as owner/name');
-  const repo = await github.getRepo(slug);
+  let repo;
+  try { repo = await github.getRepo(slug); } catch (e) {
+    if (typed && e.githubStatus === 404) return null;
+    throw e;
+  }
   let target = repo.slug;
   let original = '';
   if (!repo.canPush) {
@@ -90,17 +95,19 @@ async function fromGithub(cfg, slug, workspace) {
 }
 
 // workspace: the folders with cloned repos; new clones go to the first one.
-// opts.github: "owner/name" to add that GitHub repo (a typed GitHub URL counts too while there is a token).
+// opts.github: "owner/name" to add that GitHub repo (a typed GitHub URL counts too while there is a token, and
+// is cloned the plain way when GitHub does not show that repo to the token).
 // Inspect (or clone) a folder for the hub. Returns {name, path, repoRoot, remote, slug, defaultBranch}, plus
 // github: {login, fork} for a repo added through GitHub.
 async function add(cfg, input, { workspace, github: slug } = {}) {
   input = String(input || '').trim().replace(/^"(.*)"$/, '$1');
-  if (!slug && git.isUrl(input) && github.token()) slug = git.parseSlug(input);
+  const typed = !slug && git.isUrl(input) && !!github.token();
+  if (typed) slug = git.parseSlug(input);
   if (!slug && !input) throw new Error('Enter a folder path or a GitHub URL');
   let dir;
   let fromGh = null;
-  if (slug) {
-    fromGh = await fromGithub(cfg, slug, workspace);
+  if (slug) fromGh = await fromGithub(cfg, slug, workspace, typed);
+  if (fromGh) {
     dir = fromGh.dir;
   } else if (git.isUrl(input)) {
     const slug = git.parseSlug(input);

@@ -41,17 +41,24 @@ test('listRepos puts an owner/name or URL lookup first', async () => {
   }
 });
 
-test('fork waits while the fork is 404, then returns it', async () => {
+test('fork waits until the fork has its git data, then returns it', async () => {
   fake.state.forkMisses = 2;
   const r = await github.fork('vercel/next.js', { pollMs: 5, waitMs: 5000 });
   assert.deepStrictEqual(r, { slug: 'me/next.js', defaultBranch: 'canary' });
-  assert.strictEqual(fake.requests.filter((q) => q.url === '/api/repos/me/next.js').length, 3);
+  // GET /repos/<fork> answers at once; its commits tell when the copy is done (409 while it is empty)
+  assert.strictEqual(fake.requests.filter((q) => q.url === '/api/repos/me/next.js/commits?per_page=1').length, 3);
 });
 
 test('fork gives up with a clear message', async () => {
   fake.state.forkNever = true;
   await assert.rejects(github.fork('vercel/next.js', { pollMs: 5, waitMs: 50 }),
     { message: 'GitHub is still creating the fork. Try again in a minute.' });
+});
+
+test('fork does not wait out an error other than 404 or 409', async () => {
+  fake.state.forkMisses = 5;
+  fake.state.commitsStatus = 500;
+  await assert.rejects(github.fork('vercel/next.js', { pollMs: 5, waitMs: 5000 }), (e) => e.githubStatus === 500);
 });
 
 test('syncFork posts the branch and throws GitHub message on 409', async () => {

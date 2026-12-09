@@ -5,17 +5,19 @@ const app = require('../shared/github-app');
 const { realClock } = require('./limits');
 
 const GRANT = 'urn:ietf:params:oauth:grant-type:device_code';
-const SCOPE = 'repo read:org';
+// workflow: pushes that touch .github/workflows, and fork syncs that bring such changes in, need it.
+const SCOPE = 'repo read:org workflow';
 const EXPIRED = 'GitHub login expired. Try again.';
 const UNREACHABLE = 'Could not reach GitHub. Check the connection and try again.';
 const CANCELLED = 'GitHub login was cancelled.';
 
 // `save` writes the runner config after githubToken/githubLogin change.
 function create({ cfg, save, clock = realClock }) {
-  let pending = null; // { userCode, verificationUri, expiresAt, deviceCode, interval, timer, id }
+  let pending = null; // { userCode, verificationUri, expiresAt, deviceCode, interval, timer }
   let error = '';
   let starting = null;
   let seq = 0;
+  let naming = null; // { tok, done }: the lookup of the saved token's login name
 
   const clientId = () => String(cfg.githubClientId || app.clientId || '').trim();
 
@@ -110,8 +112,27 @@ function create({ cfg, save, clock = realClock }) {
     return starting;
   }
 
+  // A token put in config.json by hand (or from .env) has no login name: ask GitHub once and save it.
+  // A failure leaves it unknown; a network error lets the next status() try again.
+  function fillLogin() {
+    const tok = String(cfg.githubToken || '').trim();
+    if (!tok || cfg.githubLogin) return Promise.resolve();
+    if (naming && naming.tok === tok) return naming.done;
+    const n = { tok };
+    naming = n;
+    n.done = github.user(tok).then((who) => {
+      if (String(cfg.githubToken || '').trim() !== tok || cfg.githubLogin) return;
+      cfg.githubLogin = who.login;
+      save();
+    }, (e) => {
+      if (!e.githubStatus && naming === n) naming = null;
+    });
+    return n.done;
+  }
+
   function status() {
     const source = github.tokenSource();
+    if (source === 'login' && !cfg.githubLogin) fillLogin();
     return {
       login: source === 'login' ? String(cfg.githubLogin || '') : '',
       source,
@@ -132,7 +153,7 @@ function create({ cfg, save, clock = realClock }) {
 
   function stop() { cancel(); }
 
-  return { start, status, logout, stop };
+  return { start, status, logout, stop, fillLogin };
 }
 
 module.exports = { create };

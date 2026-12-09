@@ -83,7 +83,7 @@ For GitHub:
 - The client ID is in `shared/github-app.js`. `config.json` may override it with `githubClientId`. The user
   creates the OAuth App (name "Taskpilot", homepage `http://127.0.0.1:4320`, callback the same, Device Flow on),
   and the ID is committed.
-- Scope: `repo` (private repos, forks, PRs) and `read:org` (repos of the user's organisations in the list).
+- Scope: `repo` (private repos, forks, PRs), `read:org` (repos of the user's organisations in the list) and `workflow` (GitHub refuses a push that touches `.github/workflows`, or a fork sync that brings such a change in, without it).
 - `POST /local/github/login`: asks GitHub for a device code and answers with `{ userCode, verificationUri,
   expiresIn }`. The device app polls GitHub itself at the interval GitHub gives and honours `slow_down`. When the
   user authorizes, it stores the token as `githubToken` in `config.json`, with the same grouped atomic write the

@@ -109,7 +109,8 @@ async function listRepos(q) {
   return [found].concat(list.filter((r) => r.slug.toLowerCase() !== found.slug.toLowerCase()));
 }
 
-// Forks `slug` into the user's account and waits until the fork can be read.
+// Forks `slug` into the user's account and waits until the fork can be cloned. GitHub shows the new repo at
+// once but copies its git data later: until then its commits answer 409 (empty) or 404.
 async function fork(slug, opts) {
   const pollMs = (opts && opts.pollMs) || 3000;
   const waitMs = (opts && opts.waitMs) || 120000;
@@ -117,14 +118,16 @@ async function fork(slug, opts) {
   const end = Date.now() + waitMs;
   for (;;) {
     try {
-      const r = await getRepo(made.full_name);
-      return { slug: r.slug, defaultBranch: r.defaultBranch };
+      await call('GET', '/repos/' + made.full_name + '/commits?per_page=1');
+      break;
     } catch (e) {
-      if (e.unauthorized || !/^GitHub 404/.test(e.message)) throw e;
+      if (e.githubStatus !== 404 && e.githubStatus !== 409) throw e;
     }
     if (Date.now() + pollMs > end) throw new Error('GitHub is still creating the fork. Try again in a minute.');
     await new Promise((r) => setTimeout(r, pollMs));
   }
+  const r = await getRepo(made.full_name);
+  return { slug: r.slug, defaultBranch: r.defaultBranch };
 }
 
 // Brings the fork's branch up to date with its parent. Throws GitHub's message (409: conflicts, 422: no parent).

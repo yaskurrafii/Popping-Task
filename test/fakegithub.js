@@ -1,7 +1,8 @@
 'use strict';
 // A fake GitHub on a local port: the REST API under /api, the device-flow pages under /web.
 // state.token: the only bearer token the API accepts (any when empty); state.unauthorized: answer 401 to all.
-// state.forkMisses: how many times a new fork's GET answers 404 before it appears; state.forkNever: it never does.
+// A new fork's GET /repos/<fork> answers at once, like GitHub's, while its git data is still being copied:
+// state.forkMisses: how many times its /commits answers 409 (or state.commitsStatus) first; state.forkNever: it always does.
 // state.mergeUpstream: {status, message} for merge-upstream, or {hang: true}. A new pull request is always #1.
 // Device flow: state.deviceCode is the answer of /login/device/code, state.accessToken is a queue of answers to /login/oauth/access_token, each an object
 // ({error} or {access_token}) or the string 'destroy' to drop the connection.
@@ -74,12 +75,18 @@ function startFakeGithub({ repos = [], others = [], user = { login: 'me' }, onRe
       if ((m = /^\/repos\/([^/]+\/[^/]+)\/pulls$/.exec(route)) && req.method === 'POST') {
         return send(201, { number: 1, html_url: 'https://github.com/' + m[1] + '/pull/1' });
       }
-      if ((m = /^\/repos\/([^/]+\/[^/]+)$/.exec(route)) && req.method === 'GET') {
+      if ((m = /^\/repos\/([^/]+\/[^/]+)\/commits$/.exec(route)) && req.method === 'GET') {
         if (forks.has(m[1])) {
           if (state.forkNever || forks.get(m[1]) < state.forkMisses) {
             forks.set(m[1], forks.get(m[1]) + 1);
-            return send(404, { message: 'Not Found' });
+            return send(state.commitsStatus || 409, { message: 'Git Repository is empty.' });
           }
+          return send(200, [{ sha: 'abc' }]);
+        }
+        return find(m[1]) ? send(200, [{ sha: 'abc' }]) : send(404, { message: 'Not Found' });
+      }
+      if ((m = /^\/repos\/([^/]+\/[^/]+)$/.exec(route)) && req.method === 'GET') {
+        if (forks.has(m[1])) {
           const name = m[1].split('/')[1];
           const src = repos.concat(others).find((r) => r.full_name.split('/')[1] === name) || {};
           return send(200, shape({ full_name: m[1], fork: true, permissions: { push: true }, default_branch: src.default_branch, parent: src.full_name }));

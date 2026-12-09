@@ -65,6 +65,7 @@ const ui = {
   pair: null,            // {code, expiresAt} of the last pairing code
   passwordSet: false,
   local: false,          // this is the page of a device app, which needs no login
+  canPick: false,        // the device app can open the folder dialog (Windows), from /local/status
   // "From GitHub" in New board (device page only): status of GET /local/github, the repo list, and the
   // slug being added. timer polls while a login waits; seq drops repo answers that came too late.
   gh: { status: null, repos: null, listError: '', error: '', signedOut: false, adding: null, timer: null, search: null, seq: 0 }
@@ -517,12 +518,26 @@ function closeBoardModal() {
 // Only the page of a device app can open the folder dialog or use the GitHub login on it.
 function ghOn() { return ui.local && isDevice(); }
 
+// Only a device app on Windows can open the folder dialog. Elsewhere an empty Add says what to enter, as before.
+function pickOn() { return ghOn() && ui.canPick; }
+
+// Asks the device app whether it can open the folder dialog (at each connect).
+async function loadCanPick() {
+  try {
+    const s = await (await fetch('/local/status')).json();
+    ui.canPick = !!s.canPick;
+  } catch (e) {
+    ui.canPick = false;
+  }
+  syncAddButtons();
+}
+
 // On the device page an empty field turns Add (or Connect) into "Choose…", which opens the folder dialog.
 const ADD_BUTTONS = [['#modal-folder-input', '#modal-folder-btn', 'Add'], ['#folder-input', '#folder-connect-btn', 'Connect']];
 function syncAddButtons() {
   for (const [input, btn, label] of ADD_BUTTONS) {
     const b = $(btn);
-    if (!b.disabled) b.textContent = ghOn() && !$(input).value.trim() ? 'Choose…' : label;
+    if (!b.disabled) b.textContent = pickOn() && !$(input).value.trim() ? 'Choose…' : label;
   }
 }
 
@@ -574,7 +589,7 @@ function renderGh() {
   const pending = s && !signedIn ? s.pending : null;
 
   setHtml($('#gh-account'), !s ? ''
-    : s.source === 'login' ? esc(s.login) + ' · <button type="button" class="link-btn gh-signout" data-action="gh-logout">Sign out</button>'
+    : s.source === 'login' ? (s.login ? esc(s.login) : 'Signed in') + ' · <button type="button" class="link-btn gh-signout" data-action="gh-logout">Sign out</button>'
     : s.source === 'env' ? 'Signed in through GITHUB_TOKEN' : '');
   const notSetUp = !!s && !signedIn && !pending && !s.clientId;
   setHtml($('#gh-note'), notSetUp ? 'GitHub login is not set up on this device.'
@@ -614,7 +629,7 @@ function ghApply(status) {
   ui.gh.status = status;
   if (ghSignedIn()) ui.gh.signedOut = false;
   if (!ghSignedIn()) ui.gh.repos = null;
-  else if (!was || !ui.gh.repos) ghLoadRepos();
+  else if (!was || (!ui.gh.repos && !ui.gh.listError)) ghLoadRepos(); // after a failed load only a search tries again
   clearTimeout(ui.gh.timer);
   if (status.pending && ui.boardModal) ui.gh.timer = setTimeout(ghRefresh, 2000);
   renderGh();
@@ -623,7 +638,9 @@ function ghApply(status) {
 async function ghRefresh() {
   try {
     const status = await api('GET', '/local/github');
-    if (ui.boardModal) ghApply(status);
+    if (!ui.boardModal) return;
+    ui.gh.error = ''; // the device app answered: an error of an earlier refresh is over
+    ghApply(status);
   } catch (e) {
     if (!ui.boardModal) return;
     clearTimeout(ui.gh.timer);
@@ -642,8 +659,10 @@ async function ghLoadRepos() {
     ui.gh.listError = '';
   } catch (e) {
     if (seq !== ui.gh.seq || !ui.boardModal) return;
-    if (e.status === 401) return ghRefresh(); // the device app has signed out: the section asks to log in again
     ui.gh.listError = e.message;
+    // A login GitHub rejected is signed out by the device app: the section asks to log in again. A rejected
+    // GITHUB_TOKEN stays, so the list shows the error and is not loaded again.
+    if (e.status === 401) return ghRefresh();
   }
   renderGh();
 }
@@ -1102,7 +1121,7 @@ document.addEventListener('submit', async (e) => {
     const show = boardErrors(boardId, '#folder-error');
     const btn = $('#folder-connect-btn');
     let value = $('#folder-input').value.trim();
-    if (!value && ghOn() && !(value = await pickFolder(show, btn))) return;
+    if (!value && pickOn() && !(value = await pickFolder(show, btn))) return;
     const f = await addFolderFrom(value, show, btn);
     if (!f) return;
     const draft = ui.drafts.get(boardId);
@@ -1115,7 +1134,7 @@ document.addEventListener('submit', async (e) => {
     const show = (msg) => showError($('#modal-folder-error'), msg);
     const btn = $('#modal-folder-btn');
     let value = input.value.trim();
-    if (!value && ghOn() && !(value = await pickFolder(show, btn))) return;
+    if (!value && pickOn() && !(value = await pickFolder(show, btn))) return;
     const f = await addFolderFrom(value, show, btn);
     if (f) { input.value = ''; ui.modalFolders.add(f.id); renderBoardModal(); }
   } else if (kind === 'login') {
@@ -1184,6 +1203,7 @@ async function checkAccess() {
     const me = await res.json();
     ui.passwordSet = !!me.passwordSet;
     if (ui.local && me.role === undefined) return 'old';
+    if (ui.local) loadCanPick();
     if (!me.authed) return ui.local ? 'down' : 'login';
     return 'ok';
   } catch (e) {

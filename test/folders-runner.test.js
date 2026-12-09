@@ -189,3 +189,17 @@ test('a typed GitHub URL while a token is set goes the GitHub way', async (t) =>
   assert.strictEqual(f.slug, 'alice/app');
   assert.deepStrictEqual(f.github, { login: 'me', fork: '' });
 });
+
+test('a typed GitHub URL that GitHub does not show to the login falls back to a plain clone', async (t) => {
+  await withGithub(t, []);
+  const git = require('../runner/git');
+  const clones = [];
+  t.mock.method(git, 'clone', async (url, dir, opts) => { clones.push([url, opts]); makeRepo(dir); });
+  const url = 'https://github.com/hidden/app.git';
+  const f = await folders.add(cfg, url, { workspace });
+  assert.deepStrictEqual(clones, [[url, undefined]], "git's own login: no token");
+  assert.strictEqual(f.path.toLowerCase(), path.join(workspace, 'app').toLowerCase());
+  assert.strictEqual(f.github, undefined);
+  // a repo picked from the list still reports the 404
+  await assert.rejects(folders.add(cfg, '', { workspace, github: 'hidden/other' }), (e) => e.githubStatus === 404);
+});

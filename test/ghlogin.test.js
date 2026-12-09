@@ -55,7 +55,7 @@ test('start asks for the code, pending twice, then the token logs in', async () 
   const req = fake.requests[0];
   assert.strictEqual(req.url, '/web/login/device/code');
   assert.strictEqual(req.body.client_id, 'cid');
-  assert.strictEqual(req.body.scope, 'repo read:org');
+  assert.strictEqual(req.body.scope, 'repo read:org workflow');
   assert.strictEqual(req.headers.accept, 'application/json');
   assert.strictEqual(login.status().pending.userCode, 'ABCD-1234');
   for (let i = 0; i < 3; i++) { clock.advance(5000); await settle(); }
@@ -175,4 +175,33 @@ test('start() tags its errors with a status the page can show', async () => {
   const none = ghlogin.create({ cfg: {}, save() {} });
   github.configure({});
   await assert.rejects(none.start(), { status: 400, message: 'GitHub login is not set up on this device' });
+});
+
+test('a saved token without a login name gets the name from GitHub once', async () => {
+  cfg.githubToken = 'seeded';
+  assert.strictEqual(login.status().login, '');
+  await login.fillLogin();
+  assert.strictEqual(cfg.githubLogin, 'me');
+  assert.strictEqual(saves, 1);
+  assert.strictEqual(login.status().login, 'me');
+  await login.fillLogin();
+  assert.strictEqual(fake.requests.filter((r) => r.url === '/api/user').length, 1);
+  assert.strictEqual(saves, 1);
+});
+
+test('status() starts the name lookup by itself; a rejected token is not logged out by it', async () => {
+  cfg.githubToken = 'seeded';
+  login.status();
+  await settle();
+  assert.strictEqual(cfg.githubLogin, 'me');
+  const c = { githubToken: 'bad', githubApi: fake.api, githubWeb: fake.web };
+  github.configure(c);
+  fake.state.unauthorized = true;
+  let n = 0;
+  const l = ghlogin.create({ cfg: c, save: () => { n++; }, clock });
+  await l.fillLogin();
+  assert.strictEqual(c.githubToken, 'bad');
+  assert.strictEqual(c.githubLogin, undefined);
+  assert.strictEqual(n, 0);
+  l.stop();
 });

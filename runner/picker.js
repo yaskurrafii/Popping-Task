@@ -28,12 +28,25 @@ const SCRIPT = [
 
 const WINDOWS = { file: 'powershell.exe', args: ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-Command', SCRIPT] };
 
+const failure = (status, message) => Object.assign(new Error(message), { status });
+
+// Why the dialog did not open, in one line: the first line PowerShell wrote to stderr, else the exit code.
+// Never execFile's own message: it repeats the whole command line.
+function reason(cmd, err, stderr) {
+  const first = String(stderr || '').trim().split(/\r?\n/)[0].trim();
+  if (first) return first;
+  if (err.code === 'ENOENT') return cmd.file + ' was not found';
+  if (typeof err.code === 'number') return 'exit code ' + err.code;
+  if (err.signal) return 'stopped by ' + err.signal;
+  return err.code || 'it did not start';
+}
+
 function create({ command } = {}) {
   let open = false;
+  const cmd = command || (process.platform === 'win32' ? WINDOWS : null);
   const pick = (startDir) => {
-    if (open) return Promise.reject(Object.assign(new Error('The folder dialog is already open'), { status: 409 }));
-    const cmd = command || (process.platform === 'win32' ? WINDOWS : null);
-    if (!cmd) return Promise.reject(new Error('The folder dialog only works on Windows. Type the path instead.'));
+    if (open) return Promise.reject(failure(409, 'The folder dialog is already open'));
+    if (!cmd) return Promise.reject(failure(400, 'The folder dialog only works on Windows. Type the path instead.'));
     open = true;
     return new Promise((resolve, reject) => {
       try {
@@ -41,18 +54,19 @@ function create({ command } = {}) {
           windowsHide: true,
           encoding: 'utf8',
           env: { ...process.env, [ENV]: String(startDir || '') },
-        }, (err, stdout) => {
+        }, (err, stdout, stderr) => {
           open = false;
-          if (err) return reject(err);
+          if (err) return reject(failure(500, 'The folder dialog could not open: ' + reason(cmd, err, stderr)));
           resolve(String(stdout).trim() || null);
         });
       } catch (e) {
         open = false;
-        reject(e);
+        reject(failure(500, 'The folder dialog could not open: ' + e.message.split(/\r?\n/)[0]));
       }
     });
   };
-  return { pick, busy: () => open };
+  // available: whether this device can show the dialog at all (the page offers "Choose…" only then).
+  return { pick, busy: () => open, available: () => !!cmd };
 }
 
 module.exports = { create };

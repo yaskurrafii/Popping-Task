@@ -124,9 +124,9 @@ test('unpaired: / redirects to /setup; paired: /setup redirects to /', async () 
 test('/local/status has the defaults, then the config, and never the token', async () => {
   const cfg = { hubUrl: '', token: '', deviceName: '' };
   const ui = await startUi(cfg);
-  assert.deepStrictEqual((await raw(ui, '/local/status')).json, { paired: false, hubUrl: 'http://localhost:4321', deviceName: os.hostname() });
+  assert.deepStrictEqual((await raw(ui, '/local/status')).json, { paired: false, hubUrl: 'http://localhost:4321', deviceName: os.hostname(), canPick: false });
   Object.assign(cfg, { hubUrl: 'https://pc.ts.net', token: 'secret-token', deviceName: 'Laptop' });
-  assert.deepStrictEqual((await raw(ui, '/local/status')).json, { paired: true, hubUrl: 'https://pc.ts.net', deviceName: 'Laptop' });
+  assert.deepStrictEqual((await raw(ui, '/local/status')).json, { paired: true, hubUrl: 'https://pc.ts.net', deviceName: 'Laptop', canPick: false });
 });
 
 test('/local/pair calls onPair with a clean hub address; errors are 400; paired is 409', async () => {
@@ -549,7 +549,7 @@ for (const [name, start] of Object.entries(HUBS_THAT_LEAVE_THE_BODY)) {
 // Fakes for the folder dialog and the GitHub login.
 function fakeLocal(over = {}) {
   const calls = [];
-  const status = { login: 'octo', source: 'device', pending: null, error: '', clientId: 'cid' };
+  const status = { login: 'octo', source: 'login', pending: null, error: '', clientId: 'cid' };
   return {
     calls,
     picker: { pick: async (dir) => { calls.push(['pick', dir]); return 'C:\\picked'; }, busy: () => false },
@@ -604,6 +604,49 @@ test('local routes: repos 401 logs out and answers 401', async () => {
   const res = await raw(ui, '/local/github/repos?q=x');
   assert.deepStrictEqual([res.status, res.json], [401, { error: 'GitHub login expired. Log in again.' }]);
   assert.deepStrictEqual(fake.calls.slice(-1)[0], ['logout', 'GitHub login expired. Log in again.']);
+});
+
+test('local routes: a rejected GITHUB_TOKEN answers 401 and changes nothing', async () => {
+  const fake = fakeLocal({ listRepos: async () => { throw Object.assign(new Error('Bad credentials'), { unauthorized: true }); } });
+  fake.githubLogin.status = () => ({ login: '', source: 'env', pending: null, error: '', clientId: true });
+  const ui = await startUi({ token: 't' }, { picker: fake.picker, githubLogin: fake.githubLogin, listRepos: fake.listRepos });
+  const res = await raw(ui, '/local/github/repos?q=x');
+  assert.deepStrictEqual([res.status, res.json], [401, { error: 'GITHUB_TOKEN was rejected by GitHub.' }]);
+  assert.ok(!fake.calls.some((c) => c[0] === 'logout'));
+});
+
+test('local routes: an expired login token signs out with the expired message (real GitHub login)', async () => {
+  const github = require('../runner/github');
+  const ghlogin = require('../runner/ghlogin');
+  const env = process.env.GITHUB_TOKEN;
+  delete process.env.GITHUB_TOKEN;
+  const cfg = { token: 't', githubToken: 'old-tok', githubLogin: 'me', githubClientId: 'cid' };
+  github.configure(cfg);
+  cleanup.push(() => { github.configure({}); if (env !== undefined) process.env.GITHUB_TOKEN = env; });
+  let saves = 0;
+  const githubLogin = ghlogin.create({ cfg, save: () => { saves++; } });
+  cleanup.push(() => githubLogin.stop());
+  const ui = await startUi(cfg, { picker: {}, githubLogin, listRepos: async () => { throw Object.assign(new Error('GitHub 401: Bad credentials'), { unauthorized: true, githubStatus: 401 }); } });
+  const res = await raw(ui, '/local/github/repos');
+  assert.deepStrictEqual([res.status, res.json], [401, { error: 'GitHub login expired. Log in again.' }]);
+  assert.strictEqual(saves, 1);
+  assert.strictEqual(cfg.githubToken, undefined);
+  const s = (await raw(ui, '/local/github')).json;
+  assert.deepStrictEqual([s.source, s.login, s.error], ['', '', 'GitHub login expired. Log in again.']);
+});
+
+test('/local/status tells whether the folder dialog can open here', async () => {
+  const yes = await startUi({ token: 't' }, { picker: { available: () => true } });
+  assert.strictEqual((await raw(yes, '/local/status')).json.canPick, true);
+  const no = await startUi({ token: 't' }, { picker: { available: () => false } });
+  assert.strictEqual((await raw(no, '/local/status')).json.canPick, false);
+});
+
+test('local routes: a folder dialog that cannot open says why', async () => {
+  const failed = Object.assign(new Error('The folder dialog could not open: exit code 1'), { status: 500 });
+  const ui = await startUi({ token: 't' }, { picker: { pick: async () => { throw failed; } }, githubLogin: fakeLocal().githubLogin });
+  const res = await sendJson(ui, '/local/pick-folder', undefined);
+  assert.deepStrictEqual([res.status, res.json], [500, { error: 'The folder dialog could not open: exit code 1' }]);
 });
 
 test('local routes: POST refuses a foreign Origin, GET pick-folder is 404, unpaired is 404', async () => {

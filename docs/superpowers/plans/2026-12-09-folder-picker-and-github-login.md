@@ -23,7 +23,7 @@ the token. The UI shows all of this only on the device page.
   log already hides `cfg.githubToken` (`log.hide` in `runner/index.js`), and that must keep working.
 - New device-only routes are under `/local/*`, go through the local page's existing `checkRequest`, and use POST
   when they change something.
-- Scope `repo read:org`. Device-flow endpoints are `https://github.com/login/device/code` and
+- Scope `repo read:org workflow` (`workflow`: pushes and fork syncs that touch `.github/workflows`). Device-flow endpoints are `https://github.com/login/device/code` and
   `https://github.com/login/oauth/access_token`. The API is `https://api.github.com`. Tests replace both bases.
 - UI copy is in English, and short. The device page is the only place with the picker and the GitHub section.
 - Clone timeout 10 min (as today), fork wait 2 min, and hub wait 15 min for `{ github }` or URL adds. Path adds
@@ -99,7 +99,7 @@ the token. The UI shows all of this only on the device page.
   overrides it.
 - Produces `ghlogin.create({ cfg, save, clock = realClock }) -> { start, status, logout, stop }`:
   - `start() -> Promise<{ userCode, verificationUri, expiresAt }>`: `POST <web>/login/device/code` with
-    `client_id` and `scope=repo read:org` (Accept JSON). While a login is pending it returns that one.
+    `client_id` and `scope=repo read:org workflow` (Accept JSON). While a login is pending it returns that one.
     With no client ID it throws `"GitHub login is not set up on this device"`.
   - Polls `POST <web>/login/oauth/access_token` (`grant_type=urn:ietf:params:oauth:grant-type:device_code`) every
     `interval` s. `slow_down` adds 5 s. `expired_token` ends with error `"GitHub login expired. Try again."`, and

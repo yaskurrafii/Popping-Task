@@ -7,10 +7,15 @@ const ENV = 'TASKPILOT_PICK_START';
 const SCRIPT = [
   "[Console]::OutputEncoding = [Text.Encoding]::UTF8",
   "Add-Type -AssemblyName System.Windows.Forms",
+  "Add-Type -AssemblyName System.Drawing",
   "$owner = New-Object System.Windows.Forms.Form",
   "$owner.TopMost = $true",
   "$owner.ShowInTaskbar = $false",
-  "$owner.StartPosition = 'CenterScreen'",
+  "$owner.FormBorderStyle = 'None'",
+  "$owner.Opacity = 0",
+  "$owner.Size = New-Object System.Drawing.Size(1, 1)",
+  "$owner.StartPosition = 'Manual'",
+  "$owner.Location = New-Object System.Drawing.Point(0, 0)",
   "$dialog = New-Object System.Windows.Forms.FolderBrowserDialog",
   "$dialog.ShowNewFolderButton = $true",
   "$start = $env:" + ENV,
@@ -31,15 +36,20 @@ function create({ command } = {}) {
     if (!cmd) return Promise.reject(new Error('The folder dialog only works on Windows. Type the path instead.'));
     open = true;
     return new Promise((resolve, reject) => {
-      execFile(cmd.file, cmd.args, {
-        windowsHide: true,
-        encoding: 'utf8',
-        env: { ...process.env, [ENV]: String(startDir || '') },
-      }, (err, stdout) => {
+      try {
+        execFile(cmd.file, cmd.args, {
+          windowsHide: true,
+          encoding: 'utf8',
+          env: { ...process.env, [ENV]: String(startDir || '') },
+        }, (err, stdout) => {
+          open = false;
+          if (err) return reject(err);
+          resolve(String(stdout).trim() || null);
+        });
+      } catch (e) {
         open = false;
-        if (err) return reject(err);
-        resolve(String(stdout).trim() || null);
-      });
+        reject(e);
+      }
     });
   };
   return { pick, busy: () => open };

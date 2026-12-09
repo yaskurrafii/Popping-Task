@@ -37,6 +37,12 @@ test('a failing command rejects and frees the dialog', async () => {
   assert.equal(p.busy(), false);
 });
 
+test('a command that cannot start rejects and frees the dialog', async () => {
+  const p = picker.create({ command: { file: 42, args: [] } });
+  await assert.rejects(p.pick('x'));
+  assert.equal(p.busy(), false);
+});
+
 test('without a command it only works on Windows', async (t) => {
   if (process.platform === 'win32') return t.skip('windows');
   await assert.rejects(picker.create().pick('x'), /only works on Windows\. Type the path instead\./);

@@ -1119,3 +1119,14 @@ test('the console output of the app is also in device.log, without the token and
   assert.match(log(), /already running on this device/);
   assert.ok(!log().includes(token) && !log().includes(PASSWORD));
 });
+
+test('a paired device app answers /local/github, set up from cfg.githubClientId', async () => {
+  config.save(dir, { claude: { bin: process.execPath, prefixArgs: [FAKE] }, allowedRoots: [path.join(base, 'repos')], githubClientId: 'Iv1.test' });
+  const app = await start();
+  assert.strictEqual((await call(app, '/local/github')).status, 404); // not paired yet
+  await pairOk(app);
+  const res = await call(app, '/local/github');
+  assert.strictEqual(res.status, 200);
+  assert.strictEqual(res.json.clientId, true);
+  assert.strictEqual(res.json.login, '');
+});

@@ -17,6 +17,7 @@ const MAX_BODY = 1e6;
 const REMOVED = 'This device was removed from the hub. Connect it again to continue.';
 // The paths the hub's API uses. No dots and no percent-encoding, so the hub cannot read one as
 // something outside /api/.
+const EXPIRED = 'GitHub login expired. Log in again.';
 const API_PATH = /^\/api(\/[\w-]+)+$/;
 
 // Headers that belong to one connection, not to the forwarded message.
@@ -92,7 +93,7 @@ function checkRequest(req, port) {
 }
 
 // getConfig() is the live runner config; it is read for every request because pairing changes it.
-async function create({ port, webDir, getConfig, onPair, onRejected }) {
+async function create({ port, webDir, getConfig, onPair, onRejected, picker, githubLogin, listRepos }) {
   let pairing = false;
   let actualPort = port;
 
@@ -183,6 +184,37 @@ async function create({ port, webDir, getConfig, onPair, onRejected }) {
     res.end(text);
   }
 
+  // The folder dialog and GitHub. Answers 404 until the device is paired, like the rest of the page.
+  // An error without a status or a known cause is reported as a generic one: it may carry a token.
+  async function local(req, res, p, url) {
+    const cfg = getConfig();
+    const route = req.method + ' ' + p;
+    const known = ['POST /local/pick-folder', 'GET /local/github', 'POST /local/github/login', 'POST /local/github/logout', 'GET /local/github/repos'];
+    if (!cfg.token || !known.includes(route)) throw new HttpError(404, 'Not found');
+    if (req.method === 'POST') await readText(req);
+    try {
+      if (route === 'POST /local/pick-folder') {
+        const roots = Array.isArray(cfg.allowedRoots) ? cfg.allowedRoots : [];
+        return sendJson(res, 200, { path: await picker.pick(roots[0] || os.homedir()) });
+      }
+      if (route === 'GET /local/github') return sendJson(res, 200, githubLogin.status());
+      if (route === 'POST /local/github/login') return sendJson(res, 200, await githubLogin.start());
+      if (route === 'POST /local/github/logout') {
+        githubLogin.logout();
+        return sendJson(res, 200, githubLogin.status());
+      }
+      return sendJson(res, 200, { repos: await listRepos(url.searchParams.get('q') || '') });
+    } catch (e) {
+      if (e.unauthorized) {
+        githubLogin.logout(EXPIRED);
+        throw new HttpError(401, EXPIRED);
+      }
+      if (e.status) throw e;
+      if (/not set up/.test(e.message)) throw new HttpError(400, e.message);
+      throw e;
+    }
+  }
+
   async function handle(req, res) {
     checkRequest(req, actualPort);
     // Only a plain path: no absolute-form target. Appended to a fixed origin it stays a path.
@@ -195,6 +227,7 @@ async function create({ port, webDir, getConfig, onPair, onRejected }) {
       return forward(req, res, sent + url.search);
     }
     if (req.method === 'POST' && p === '/local/pair') return pair(req, res);
+    if (p.startsWith('/local/') && p !== '/local/status') return local(req, res, p, url);
     if (req.method !== 'GET') throw new HttpError(404, 'Not found');
     const cfg = getConfig();
     if (p === '/local/status') {

@@ -8,6 +8,9 @@ const config = require('./config');
 const files = require('./files');
 const localui = require('./localui');
 const runnerLib = require('./index');
+const github = require('./github');
+const picker = require('./picker');
+const ghlogin = require('./ghlogin');
 const { REMOVED_MESSAGE } = require('./hubclient');
 
 const WEB_DIR = path.join(__dirname, '..', 'web');
@@ -139,13 +142,19 @@ async function start({ dir, cfg, webDir = WEB_DIR, port, signal, ...runnerOpts }
 
   // The page first: a second copy of the app fails here, before it touches the runner's data.
   // The page reports a rejection only while cfg.token is the rejected token.
-  const page = await listen({ port, webDir, getConfig: () => cfg, onPair, onRejected: () => unpair(cfg.token) });
+  github.configure(cfg);
+  const githubLogin = ghlogin.create({ cfg, save: saveConfig });
+  const page = await listen({
+    port, webDir, getConfig: () => cfg, onPair, onRejected: () => unpair(cfg.token),
+    picker: picker.create(), githubLogin, listRepos: (q) => github.listRepos(q)
+  });
 
   // For the end of the process, so it does not wait forever. What is cut off then is picked up by
   // recovery at the next start.
   function stop() {
     if (stopping) return stopping;
     quit.abort();
+    githubLogin.stop();
     clearTimeout(retryTimer);
     let limit;
     stopping = Promise.race([

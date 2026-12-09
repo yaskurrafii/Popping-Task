@@ -1,5 +1,6 @@
 'use strict';
-// GitHub REST calls for pull requests. Only used when the runner has a GitHub token.
+// GitHub REST calls: pull requests, repos and forks. Only used when the runner has a GitHub token.
+const git = require('./git');
 
 let cfg = {};
 
@@ -10,12 +11,23 @@ function token() {
   return String(cfg.githubToken || process.env.GITHUB_TOKEN || '').trim();
 }
 
-async function call(method, url, body, signal) {
-  const res = await fetch('https://api.github.com' + url, {
+// 'login' for the token saved by Login with GitHub, 'env' for GITHUB_TOKEN, '' for none.
+function tokenSource() {
+  if (String(cfg.githubToken || '').trim()) return 'login';
+  return String(process.env.GITHUB_TOKEN || '').trim() ? 'env' : '';
+}
+
+// cfg.githubApi and cfg.githubWeb are for tests: they replace GitHub's addresses.
+const apiBase = () => cfg.githubApi || 'https://api.github.com';
+const webBase = () => cfg.githubWeb || 'https://github.com';
+
+// `tok` replaces the saved token (to check one that is not saved yet).
+async function call(method, url, body, signal, tok) {
+  const res = await fetch(apiBase() + url, {
     method,
     signal,
     headers: {
-      Authorization: 'Bearer ' + token(),
+      Authorization: 'Bearer ' + (tok === undefined ? token() : tok),
       Accept: 'application/vnd.github+json',
       'X-GitHub-Api-Version': '2022-11-28',
       'User-Agent': 'taskpilot',
@@ -28,7 +40,9 @@ async function call(method, url, body, signal) {
   try { data = text ? JSON.parse(text) : null; } catch (e) { data = { message: text }; }
   if (!res.ok) {
     const detail = data && data.errors && data.errors[0] && (data.errors[0].message || data.errors[0].code);
-    throw new Error('GitHub ' + res.status + ': ' + ((data && data.message) || 'request failed') + (detail ? ' (' + detail + ')' : ''));
+    const err = new Error('GitHub ' + res.status + ': ' + ((data && data.message) || 'request failed') + (detail ? ' (' + detail + ')' : ''));
+    if (res.status === 401) err.unauthorized = true;
+    throw err;
   }
   return data;
 }
@@ -62,4 +76,59 @@ function mergePR(slug, number) {
   return call('PUT', '/repos/' + slug + '/pulls/' + number + '/merge', { merge_method: 'squash' });
 }
 
-module.exports = { configure, token, createPR, getPR, mergePR };
+const user = (tok) => call('GET', '/user', undefined, undefined, tok).then((u) => ({ login: u.login }));
+
+function repoShape(r) {
+  return {
+    slug: r.full_name,
+    private: !!r.private,
+    fork: !!r.fork,
+    canPush: !!(r.permissions && r.permissions.push),
+    defaultBranch: r.default_branch || 'main',
+    description: r.description || '',
+    pushedAt: r.pushed_at || '',
+    parent: (r.parent && r.parent.full_name) || ''
+  };
+}
+
+const getRepo = (slug) => call('GET', '/repos/' + slug).then(repoShape);
+
+async function listRepos(q) {
+  q = String(q || '').trim();
+  const all = await call('GET', '/user/repos?affiliation=owner,collaborator,organization_member&sort=pushed&per_page=100');
+  const needle = q.toLowerCase();
+  const list = (all || []).map(repoShape).filter((r) => !needle || r.slug.toLowerCase().includes(needle));
+  const slug = /^[\w.-]+\/[\w.-]+$/.test(q) ? q : git.parseSlug(q);
+  if (!slug) return list;
+  let found;
+  try { found = await getRepo(slug); } catch (e) {
+    if (e.unauthorized) throw e;
+    return list; // not found, or not visible: the list stands
+  }
+  return [found].concat(list.filter((r) => r.slug.toLowerCase() !== found.slug.toLowerCase()));
+}
+
+// Forks `slug` into the user's account and waits until the fork can be read.
+async function fork(slug, opts) {
+  const pollMs = (opts && opts.pollMs) || 3000;
+  const waitMs = (opts && opts.waitMs) || 120000;
+  const made = await call('POST', '/repos/' + slug + '/forks');
+  const end = Date.now() + waitMs;
+  for (;;) {
+    try {
+      const r = await getRepo(made.full_name);
+      return { slug: r.slug, defaultBranch: r.defaultBranch };
+    } catch (e) {
+      if (e.unauthorized || !/^GitHub 404/.test(e.message)) throw e;
+    }
+    if (Date.now() + pollMs > end) throw new Error('GitHub is still creating the fork. Try again in a minute.');
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+}
+
+// Brings the fork's branch up to date with its parent. Throws GitHub's message (409: conflicts, 422: no parent).
+async function syncFork(slug, branch) {
+  await call('POST', '/repos/' + slug + '/merge-upstream', { branch });
+}
+
+module.exports = { configure, token, tokenSource, webBase, user, getRepo, listRepos, fork, syncFork, createPR, getPR, mergePR };

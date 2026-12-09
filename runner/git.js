@@ -100,7 +100,8 @@ function inTurn(key, signal, add) {
 }
 
 // When aborted, or after `limit` ms, git and its hooks are killed and what they made is removed.
-async function addWorktree(repoRoot, wtPath, branch, { signal, limit = ADD_LIMIT_MS } = {}) {
+// A new branch starts at `startPoint` (default: the repo's HEAD).
+async function addWorktree(repoRoot, wtPath, branch, { signal, limit = ADD_LIMIT_MS, startPoint } = {}) {
   // Not the root: a linked worktree has its own, and shares the list with its repo.
   const common = fs.realpathSync.native(path.resolve(repoRoot, await git(['rev-parse', '--git-common-dir'], repoRoot)));
   return inTurn(common.toLowerCase(), signal, async () => {
@@ -110,7 +111,7 @@ async function addWorktree(repoRoot, wtPath, branch, { signal, limit = ADD_LIMIT
     let late = false;
     const timer = setTimeout(() => { late = true; stop.abort(); }, limit);
     try {
-      return await tryAdd(repoRoot, wtPath, branch, stop.signal);
+      return await tryAdd(repoRoot, wtPath, branch, startPoint, stop.signal);
     } catch (e) {
       if (!stop.signal.aborted) throw e;
       await dropWorktree(repoRoot, wtPath, path.join(common, 'refs', 'heads', branch + '.lock'));
@@ -125,12 +126,13 @@ async function addWorktree(repoRoot, wtPath, branch, { signal, limit = ADD_LIMIT
 
 // Removing the repo's last worktree also deletes .git/worktrees, at times just when an add needs it. The
 // add then fails before it has made anything, and is tried again.
-async function tryAdd(repoRoot, wtPath, branch, signal) {
+async function tryAdd(repoRoot, wtPath, branch, startPoint, signal) {
   fs.mkdirSync(path.dirname(wtPath), { recursive: true });
+  const make = startPoint ? ['--no-track', '-b', branch, wtPath, startPoint] : ['-b', branch, wtPath, 'HEAD'];
   for (let n = 1; ; n++) {
     const exists = await git(['rev-parse', '--verify', '--quiet', 'refs/heads/' + branch], repoRoot).then(() => true, () => false);
     try {
-      return await git(['worktree', 'add'].concat(exists ? [wtPath, branch] : ['-b', branch, wtPath, 'HEAD']), repoRoot, { signal });
+      return await git(['worktree', 'add'].concat(exists ? [wtPath, branch] : make), repoRoot, { signal });
     } catch (e) {
       if (signal.aborted || n === ADD_TRIES || fs.existsSync(wtPath)) throw e;
     }
@@ -145,6 +147,20 @@ async function dropWorktree(repoRoot, wtPath, branchLock) {
     await git(['worktree', 'remove', '--force', '--force', wtPath], repoRoot).catch(() => {}); // not in the list yet
   } catch (e) {
     console.error('[runner] could not remove the unfinished working copy', wtPath, e.message);
+  }
+}
+
+// Fast-forwards the repo's `branch` to origin/<branch> when that is safe: the root has it checked out, with no
+// changes to tracked files. Returns false when it was not done.
+async function fastForward(repoRoot, branch, signal) {
+  try {
+    if ((await git(['rev-parse', '--abbrev-ref', 'HEAD'], repoRoot)) !== branch) return false;
+    if (await git(['status', '--porcelain', '--untracked-files=no'], repoRoot)) return false;
+    await git(['merge', '--ff-only', '--quiet', 'origin/' + branch], repoRoot, { signal });
+    return true;
+  } catch (e) {
+    if (signal && signal.aborted) throw e;
+    return false;
   }
 }
 
@@ -180,4 +196,4 @@ async function clearLocks(wt, branch) {
   }
 }
 
-module.exports = { git, tokenEnv, isUrl, parseSlug, inspect, clone, fetch, addWorktree, removeWorktree, commitAll, push, clearLocks };
+module.exports = { git, tokenEnv, isUrl, parseSlug, inspect, clone, fetch, addWorktree, fastForward, removeWorktree, commitAll, push, clearLocks };

@@ -2,8 +2,8 @@
 // A fake GitHub on a local port: the REST API under /api, the device-flow pages under /web.
 // state.token: the only bearer token the API accepts (any when empty); state.unauthorized: answer 401 to all.
 // state.forkMisses: how many times a new fork's GET answers 404 before it appears; state.forkNever: it never does.
-// state.mergeUpstream: {status, message} for merge-upstream. Device flow: state.deviceCode is the answer of
-// /login/device/code, state.accessToken is a queue of answers to /login/oauth/access_token, each an object
+// state.mergeUpstream: {status, message} for merge-upstream. A new pull request is always #1.
+// Device flow: state.deviceCode is the answer of /login/device/code, state.accessToken is a queue of answers to /login/oauth/access_token, each an object
 // ({error} or {access_token}) or the string 'destroy' to drop the connection.
 const http = require('http');
 
@@ -69,6 +69,9 @@ function startFakeGithub({ repos = [], others = [], user = { login: 'me' }, onRe
       if ((m = /^\/repos\/([^/]+\/[^/]+)\/merge-upstream$/.exec(route)) && req.method === 'POST') {
         const r = state.mergeUpstream || { status: 200, message: 'Successfully fetched and fast-forwarded from upstream.' };
         return send(r.status, { message: r.message });
+      }
+      if ((m = /^\/repos\/([^/]+\/[^/]+)\/pulls$/.exec(route)) && req.method === 'POST') {
+        return send(201, { number: 1, html_url: 'https://github.com/' + m[1] + '/pull/1' });
       }
       if ((m = /^\/repos\/([^/]+\/[^/]+)$/.exec(route)) && req.method === 'GET') {
         if (forks.has(m[1])) {

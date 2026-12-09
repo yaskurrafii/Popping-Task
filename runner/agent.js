@@ -145,13 +145,40 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = [LEGACY_WORKTR
       wt.folders = r.folders.map((f) => ({ id: f.id, name: f.name, rel: path.relative(repoRoot, f.path) }));
       if (!fs.existsSync(wt.path)) {
         if (!create) continue;
-        await git.addWorktree(repoRoot, wt.path, t.branch, { signal });
+        const startPoint = await updateFork(t, repoRoot, r, signal);
+        await git.addWorktree(repoRoot, wt.path, t.branch, { signal, startPoint });
         store.log(t, 'Start', 'Created a working copy of ' + wt.label, { mono: t.branch });
       }
       await checkWorktree(wt, t.branch);
     }
     delete t.adopted; // its records have now been checked
     store.save();
+  }
+
+  // The GitHub token for git, only for a repo added through GitHub by the login that is signed in now (a
+  // GITHUB_TOKEN from the environment has the login ''). undefined otherwise: git then uses its own login.
+  function gitToken(folders) {
+    const tok = github.token();
+    if (!tok) return undefined;
+    return folders.some((f) => f && f.github && (f.github.login || '') === (cfg.githubLogin || '')) ? tok : undefined;
+  }
+
+  // A fork added through GitHub gets its default branch synced with the original and fetched before a new
+  // working copy is made. Returns where the task branch starts ('' for the repo's HEAD). Never fails the task.
+  async function updateFork(t, repoRoot, r, signal) {
+    const f = r.folders.find((x) => x.github && x.github.fork && gitToken([x]));
+    if (!f) return '';
+    const token = gitToken([f]);
+    const base = r.info.defaultBranch;
+    try {
+      await github.syncFork(r.info.slug, base);
+      await git.fetch(repoRoot, 'origin', { token, signal });
+    } catch (e) {
+      if (signal && signal.aborted) throw e;
+      store.log(t, 'Start', 'Could not update the fork from ' + f.github.fork + ': ' + e.message);
+      return '';
+    }
+    return (await git.fastForward(repoRoot, base, signal)) ? '' : 'origin/' + base;
   }
 
   function real(p) {
@@ -583,9 +610,10 @@ function create({ cfg, store, tpDir, workspace, legacyWorktrees = [LEGACY_WORKTR
   // Push, retrying network errors with the network back-off (until the give-up time or a stop).
   async function pushWithRetry(t, wt, run) {
     const since = clock.now();
+    const token = gitToken((wt.folders || []).map((f) => store.folder(f.id)));
     for (let attempt = 0; ; attempt++) {
       try {
-        return await git.push(wt.path, t.branch, run.abort.signal);
+        return await git.push(wt.path, t.branch, run.abort.signal, { token });
       } catch (e) {
         checkAbort(run);
         const wait = limits.backoff(attempt);

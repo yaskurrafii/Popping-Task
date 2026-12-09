@@ -502,3 +502,104 @@ test('stop with a hanging checkout and a task that waits for its turn: the secon
   assert.ok(!fs.existsSync(path.join(base, 'runner', '.taskpilot', 'worktrees', one.key, 'app')));
   assert.ok(!fs.existsSync(path.join(base, 'runner', '.taskpilot', 'worktrees', two.key, 'app')));
 });
+
+// A repo added through GitHub. Its origin is a local bare repo at .../github.com/me/app.git, so its slug is
+// me/app; the fake GitHub's merge-upstream moves that repo's main to an upstream commit. A pre-push hook
+// records whether git got the token header.
+const { startFakeGithub } = require('./fakegithub');
+async function withGithubFolder(ghFolder, fn) {
+  const fork = path.join(base, 'github.com', 'me', 'app.git').split(path.sep).join('/');
+  fs.mkdirSync(fork, { recursive: true });
+  git(base, 'init', '-q', '--bare', fork);
+  git(repoDir(), 'remote', 'add', 'origin', fork);
+  git(repoDir(), 'push', '-q', 'origin', 'main');
+  git(repoDir(), 'fetch', '-q', 'origin');
+  git(repoDir(), 'remote', 'set-head', 'origin', 'main'); // as a clone has it
+  const first = git(repoDir(), 'rev-parse', 'main');
+  const upstream = git(repoDir(), 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'from upstream');
+  const pushedEnv = path.join(base, 'push-env.txt');
+  fs.writeFileSync(path.join(repoDir(), '.git', 'hooks', 'pre-push'),
+    '#!/bin/sh\necho "${GIT_CONFIG_KEY_0:-none}" > "' + pushedEnv.split(path.sep).join('/') + '"\n', { mode: 0o755 });
+  const seen = { worktreesAtSync: null };
+  const fake = await startFakeGithub({
+    onRequest: (q) => {
+      if (!/merge-upstream$/.test(q.url) || fake.state.mergeUpstream) return;
+      seen.worktreesAtSync = git(repoDir(), 'worktree', 'list').split('\n').length;
+      git(repoDir(), 'push', '-q', fork, upstream + ':refs/heads/main');
+    }
+  });
+  Object.assign(runner.cfg, { githubApi: fake.api, githubToken: 'tok', githubLogin: 'me' });
+  if (ghFolder) runner.store.db.folders.push({ id: 'f_1', name: 'app', path: repoDir(), github: ghFolder });
+  const syncs = () => fake.requests.filter((q) => /merge-upstream$/.test(q.url));
+  const header = () => fs.readFileSync(pushedEnv, 'utf8').trim();
+  try {
+    await fn({ fake, first, upstream, seen, syncs, header });
+  } finally {
+    await fake.close();
+  }
+}
+const CHANGE = [init, { write: { file: 'c.txt', text: 'c\n' } }, result('ok'), { exit: 0 }];
+
+test('a fork is synced before its working copy is made: the branch starts at the upstream commit and pushes with the token', async () => {
+  writeScript(CHANGE);
+  await withGithubFolder({ login: 'me', fork: 'acme/app' }, async ({ upstream, seen, syncs, header }) => {
+    const t = await newTask('Fork');
+    await until(() => t.status === 'review' || t.status === 'failed');
+    assert.strictEqual(t.status, 'review', t.error);
+    assert.deepStrictEqual(syncs().map((q) => [q.url, q.body]), [['/api/repos/me/app/merge-upstream', { branch: 'main' }]]);
+    assert.strictEqual(seen.worktreesAtSync, 1, 'merge-upstream came before the working copy');
+    assert.strictEqual(git(repoDir(), 'rev-parse', t.branch + '~1'), upstream);
+    assert.strictEqual(git(repoDir(), 'rev-parse', 'main'), upstream, 'the clean default branch was fast-forwarded');
+    assert.strictEqual(header(), 'http.https://github.com/.extraheader');
+    assert.ok(texts(t).includes('Opened pull request #1 in me/app'), texts(t).join(' | '));
+  });
+});
+
+test('a fork whose root is on another branch: the task branch starts at origin/<base>, the root is left alone', async () => {
+  writeScript(CHANGE);
+  await withGithubFolder({ login: 'me', fork: 'acme/app' }, async ({ first, upstream }) => {
+    git(repoDir(), 'checkout', '-q', '-b', 'side');
+    const t = await newTask('Side');
+    await until(() => t.status === 'review' || t.status === 'failed');
+    assert.strictEqual(t.status, 'review', t.error);
+    assert.strictEqual(git(repoDir(), 'rev-parse', t.branch + '~1'), upstream);
+    assert.strictEqual(git(repoDir(), 'rev-parse', 'main'), first);
+    assert.strictEqual(git(repoDir(), 'rev-parse', '--abbrev-ref', 'HEAD'), 'side');
+  });
+});
+
+test('a fork GitHub cannot sync: the task still runs, with one line saying why', async () => {
+  writeScript(CHANGE);
+  await withGithubFolder({ login: 'me', fork: 'acme/app' }, async ({ fake, first }) => {
+    fake.state.mergeUpstream = { status: 409, message: 'There are merge conflicts' };
+    const t = await newTask('Conflict');
+    await until(() => t.status === 'review' || t.status === 'failed');
+    assert.strictEqual(t.status, 'review', t.error);
+    const lines = texts(t).filter((x) => /^Could not update the fork/.test(x));
+    assert.deepStrictEqual(lines, ['Could not update the fork from acme/app: GitHub 409: There are merge conflicts']);
+    assert.strictEqual(t.log.find((e) => e.text === lines[0]).kind, 'Start');
+    assert.strictEqual(git(repoDir(), 'rev-parse', t.branch + '~1'), first);
+  });
+});
+
+test('a folder not added through GitHub: no sync, and git pushes without the token', async () => {
+  writeScript(CHANGE);
+  await withGithubFolder(null, async ({ syncs, header }) => {
+    const t = await newTask('Plain');
+    await until(() => t.status === 'review' || t.status === 'failed');
+    assert.strictEqual(t.status, 'review', t.error);
+    assert.deepStrictEqual(syncs(), []);
+    assert.strictEqual(header(), 'none');
+  });
+});
+
+test('a folder added through GitHub by another login: no sync, and git pushes without the token', async () => {
+  writeScript(CHANGE);
+  await withGithubFolder({ login: 'other', fork: 'acme/app' }, async ({ syncs, header }) => {
+    const t = await newTask('Other');
+    await until(() => t.status === 'review' || t.status === 'failed');
+    assert.strictEqual(t.status, 'review', t.error);
+    assert.deepStrictEqual(syncs(), []);
+    assert.strictEqual(header(), 'none');
+  });
+});

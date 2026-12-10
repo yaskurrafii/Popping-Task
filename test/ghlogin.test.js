@@ -6,6 +6,9 @@ const { startFakeGithub } = require('./fakegithub');
 const github = require('../runner/github');
 const ghlogin = require('../runner/ghlogin');
 
+// These tests set the Client ID themselves, so they do not depend on the one this build ships with.
+require('../shared/github-app').clientId = '';
+
 function fakeClock(start) {
   let now = start;
   let timers = [];

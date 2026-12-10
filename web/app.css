@@ -356,7 +356,7 @@ fieldset.field { min-width: 0; }
 .gh-list { display: flex; flex-direction: column; gap: 4px; max-height: 248px; overflow-y: auto; padding-right: 2px; }
 .gh-list .form-error, .gh-empty { margin: 0; padding: 4px 0; }
 .gh-row { flex: 0 0 auto; min-height: 44px; gap: 8px; padding: 5px 10px; font-size: 13px; }
-.gh-row:hover { background: #FAFAF7; }
+.gh-row:hover { background: var(--hover); }
 .gh-row .option-text b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .gh-row[aria-busy="true"] { cursor: progress; }
 .gh-row:focus-visible { outline-offset: -2px; }

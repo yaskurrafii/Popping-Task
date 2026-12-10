@@ -82,7 +82,7 @@ In **New board**, add the folders the board works in:
 - **Leave the field empty and click Choose…** to pick a folder in the Windows folder dialog.
 - **From GitHub:** click **Login with GitHub**, enter the code on github.com, and pick a repo from the list. A repo you can push to is cloned. A repo you cannot push to (someone else's open source project) is forked to your account first, and the fork is cloned with the original as `upstream`. Before each task the fork is brought up to date with the original.
 
-The login asks GitHub for `repo read:org workflow`: read and push your repos, see your organizations' repos, and push changes to `.github/workflows`. The token stays on that PC, in `%LOCALAPPDATA%\Taskpilot\config.json`, and is only used for folders added from GitHub. **Sign out** in the same dialog removes it. Repos of an organization that limits OAuth apps may need an admin to approve Taskpilot first.
+The login asks GitHub for `repo read:org workflow`: read and push your repos, see your organizations' repos, and push changes to `.github/workflows`. The token stays on that PC, in `%LOCALAPPDATA%\Taskpilot\config.json`. It is used to list, fork and clone your repos, and to push only folders added from GitHub; other folders keep using your own git login. A `GITHUB_TOKEN` in the device's environment works the same way. **Sign out** in the same dialog removes it. Repos of an organization that limits OAuth apps may need an admin to approve Taskpilot first.
 
 Everyone uses the same GitHub OAuth app, whose Client ID is in `shared/github-app.js`. To use your own, create an OAuth App on GitHub with **Enable Device Flow** checked (no client secret is needed), and put its Client ID in `githubClientId` in the device's `config.json`.
 
